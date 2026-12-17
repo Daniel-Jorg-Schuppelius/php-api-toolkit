@@ -13,16 +13,32 @@ declare(strict_types=1);
 namespace APIToolkit\Entities\Information;
 
 use APIToolkit\Contracts\Abstracts\NamedValue;
+use APIToolkit\Contracts\Interfaces\NamedEntityInterface;
 use CommonToolkit\Helper\Data\WebLinkHelper;
 use Psr\Log\LoggerInterface;
 
+/**
+ * Keeps the link as delivered: a normalized form (lower-case host, default path
+ * "/", no standard port) is a different string to the source system on write-back.
+ * Comparisons go through normalize() and equals().
+ */
 class Link extends NamedValue {
     public function __construct(mixed $data = null, ?LoggerInterface $logger = null) {
         $this->entityName = 'link';
-        if (is_string($data)) {
-            $data = WebLinkHelper::normalize($data) ?? $data;
-        }
         parent::__construct($data, $logger);
+    }
+
+    /** Lower-case scheme and host, without standard port; the raw value if it is no URL. */
+    public function normalize(): ?string {
+        return is_string($this->value) ? WebLinkHelper::normalize($this->value) ?? $this->value : null;
+    }
+
+    public function equals(NamedEntityInterface $other): bool {
+        if ($other instanceof self && get_class($this) === get_class($other) && is_string($this->value) && is_string($other->value)) {
+            return $this->normalize() === $other->normalize();
+        }
+
+        return parent::equals($other);
     }
 
     public function isValid(): bool {

@@ -214,7 +214,8 @@ abstract class NamedValues implements Countable, IteratorAggregate, NamedValuesI
                     throw new InvalidArgumentException("Value must be an array of scalars, or a nested array.");
                 }
             }
-        } else {
+        } elseif (!is_null($data)) {
+            // null is an empty list; a [null] entry broke toArray(), count() and isEmpty().
             $result[] = $data;
         }
         return $result;

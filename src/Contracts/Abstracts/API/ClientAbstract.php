@@ -748,28 +748,27 @@ abstract class ClientAbstract implements ApiClientInterface {
         }
 
         // Apply default query parameters. Guzzle's "query" option replaces
-        // any query string already present in the URI, so parameters from
-        // the URI must be extracted and merged to survive the merge.
+        // any query string already present in the URI, so the URI query moves
+        // into the option. It stays raw: parse_str() would collapse a repeated
+        // key (include=a&include=b) to its last value.
         // Precedence: explicit options['query'] > URI query > defaults.
         if (!empty($this->defaultQueryParams)) {
-            $query = $this->defaultQueryParams;
-
-            $uriParts = explode('?', $uri, 2);
-            if (isset($uriParts[1])) {
-                parse_str($uriParts[1], $uriQuery);
-                $query = array_merge($query, $uriQuery);
-                $uri = $uriParts[0];
-            }
+            [$uri, $uriQuery] = array_pad(explode('?', $uri, 2), 2, '');
 
             $explicitQuery = $options['query'] ?? null;
-            if (is_string($explicitQuery)) {
-                parse_str($explicitQuery, $explicitQuery);
-            }
-            if (is_array($explicitQuery)) {
-                $query = array_merge($query, $explicitQuery);
-            }
+            $explicitQuery = is_array($explicitQuery) ? http_build_query($explicitQuery, '', '&', PHP_QUERY_RFC3986) : (is_string($explicitQuery) ? $explicitQuery : '');
+            $explicitNames = self::queryNames($explicitQuery);
+            $uriNames = self::queryNames($uriQuery);
 
-            $options['query'] = $query;
+            $parts = [http_build_query(array_diff_key($this->defaultQueryParams, $uriNames, $explicitNames), '', '&', PHP_QUERY_RFC3986)];
+            foreach (explode('&', $uriQuery) as $pair) {
+                if ($pair !== '' && !isset($explicitNames[self::queryName($pair)])) {
+                    $parts[] = $pair;
+                }
+            }
+            $parts[] = $explicitQuery;
+
+            $options['query'] = implode('&', array_filter($parts, static fn (string $part): bool => $part !== ''));
         }
 
         // Request middleware may mutate the options or short-circuit the call
@@ -941,6 +940,28 @@ abstract class ClientAbstract implements ApiClientInterface {
         }
 
         return $params;
+    }
+
+    /**
+     * @return array<string, true> Top-level parameter names of a query string.
+     */
+    private static function queryNames(string $query): array {
+        $names = [];
+        foreach (explode('&', $query) as $pair) {
+            if ($pair !== '') {
+                $names[self::queryName($pair)] = true;
+            }
+        }
+
+        return $names;
+    }
+
+    /** "filter%5Bname%5D=x" names the parameter "filter". */
+    private static function queryName(string $pair): string {
+        $name = urldecode(explode('=', $pair, 2)[0]);
+        $bracket = strpos($name, '[');
+
+        return $bracket !== false && $bracket > 0 ? substr($name, 0, $bracket) : $name;
     }
 
     /** Strip the userinfo part (user:pass@) from a URL for logging. */

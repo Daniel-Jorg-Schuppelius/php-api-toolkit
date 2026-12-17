@@ -52,11 +52,29 @@ abstract class NamedEntity implements NamedEntityInterface {
     }
 
     /**
+     * Payload keys that are no PHP identifier ("$ref", SCIM URNs, "costs (net)") and
+     * the property each one is read into. toArray() writes the property back under
+     * the payload key; without an alias such keys were dropped.
+     *
+     * @return array<string, string> Payload key => property name
+     */
+    public static function apiKeyAliases(): array {
+        return [];
+    }
+
+    /**
      * @param array<string, mixed>|object $data
      */
     public function setData(array|object $data): NamedEntityInterface {
         if (is_object($data)) {
             $data = (array) $data;
+        }
+
+        foreach (static::apiKeyAliases() as $apiKey => $property) {
+            if (array_key_exists($apiKey, $data)) {
+                $data[$property] = $data[$apiKey];
+                unset($data[$apiKey]);
+            }
         }
 
         $reflectionClass = new ReflectionClass($this);
@@ -261,9 +279,10 @@ abstract class NamedEntity implements NamedEntityInterface {
      */
     protected function getArray(bool $asStringValues = false, bool $dateAsStringValues = true, string $dateFormat = DateTime::RFC3339_EXTENDED): array {
         $result = [];
+        $apiKeys = array_flip(static::apiKeyAliases());
 
         foreach ($this->getEntityProperties(true) as $key => $property) {
-            $result[$key] = $this->makeArray($key, $property, $asStringValues, $dateAsStringValues, $dateFormat)[$key];
+            $result[$apiKeys[$key] ?? $key] = $this->makeArray($key, $property, $asStringValues, $dateAsStringValues, $dateFormat)[$key];
         }
 
         return $result;

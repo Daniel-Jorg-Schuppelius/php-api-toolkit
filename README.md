@@ -56,6 +56,37 @@ class CreatedID extends ID {
 
 Other `NamedValue` types keep their object form (`{"customer": {"number": 10308}}`).
 
+### Payload keys that are no PHP identifier
+
+Keys such as `$ref`, SCIM extension URNs or `time_costs (sales_value)` cannot be
+property names. The entity maps them in `apiKeyAliases()`; `setData()` reads the
+payload key into the property and `toArray()` writes it back under the payload key,
+in property order:
+
+```php
+class Group extends NamedEntity {
+    protected ?string $ref = null;
+
+    public static function apiKeyAliases(): array {
+        return ['$ref' => 'ref'];
+    }
+}
+```
+
+### Values go back as delivered
+
+`EmailAddress` and `Link` keep the value the API sent (an e-mail address only loses
+surrounding whitespace). `toArray()` returns that value unchanged, so writing a record
+back does not rewrite it in the source system. Use `normalize()` for lookups.
+`equals()` compares e-mail addresses without regard to case and links in normalized
+form (lower-case scheme and host, no standard port).
+
+### Empty collections
+
+A `NamedValues` collection built from `null`, for example a collection property of an
+entity created without data, is empty: `count()` is 0 and `toArray()` returns `[]`.
+A single entity passed in is still wrapped as a one-element list.
+
 ## Installation
 
 ```bash
@@ -340,6 +371,25 @@ $client->setDefaultQueryParams([
 $client->addDefaultQueryParam('locale', 'de_DE');
 $client->removeDefaultQueryParam('format');
 ```
+
+A parameter given in the request URI or in the `query` option replaces the default of
+the same name. Repeated keys in the URI (`include=a&include=b`) are kept.
+
+## Query Encoding (OpenAPI)
+
+`EndpointAbstract::getContents()` encodes its query with `http_build_query()` by
+default: lists become `include[0]=a&include[1]=b`, booleans `1`/`0`. APIs described by
+OpenAPI (`style: form`, `explode: true`) expect a repeated key and `true`/`false`. An
+endpoint opts in:
+
+```php
+abstract class MyEndpoint extends EndpointAbstract {
+    protected bool $openApiQuery = true; // include=a&include=b&force=true
+}
+```
+
+`static::withQuery($path, $params)` applies the same encoding to a path, for example
+for write requests that carry query parameters. Null values are dropped.
 
 ## User-Agent
 

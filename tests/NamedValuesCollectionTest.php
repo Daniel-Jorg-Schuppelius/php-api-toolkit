@@ -12,10 +12,11 @@ declare(strict_types=1);
 
 namespace Tests;
 
+use APIToolkit\Contracts\Abstracts\NamedEntity;
 use APIToolkit\Entities\Common\{Address, Addresses};
 use InvalidArgumentException;
 use Tests\Contracts\Test;
-use Tests\TestEntities\StringCheckers;
+use Tests\TestEntities\{StringChecker, StringCheckers};
 
 /**
  * Tests for the new NamedValues collection methods and validation features.
@@ -329,4 +330,29 @@ class NamedValuesCollectionTest extends Test {
 
         $this->assertFalse($checkers->isValid());
     }
+
+    // ==================== empty ====================
+
+    public function test_null_is_an_empty_collection(): void {
+        $checkers = new StringCheckers(null, $this->logger);
+
+        $this->assertCount(0, $checkers);
+        $this->assertTrue($checkers->isEmpty());
+        $this->assertNull($checkers->getFirstValue());
+        $this->assertSame([], $checkers->toArray());
+    }
+
+    public function test_a_single_entity_is_still_wrapped(): void {
+        $checker = new StringChecker(['stringVar1' => 'a', 'stringVar5' => 'b'], $this->logger);
+
+        $this->assertSame([$checker], (new StringCheckers($checker, $this->logger))->getValues());
+    }
+
+    public function test_an_entity_built_without_data_serializes_its_collections_empty(): void {
+        $this->assertSame(['checkers' => []], (new CheckerHolder)->toArray());
+    }
+}
+
+class CheckerHolder extends NamedEntity {
+    protected StringCheckers $checkers;
 }

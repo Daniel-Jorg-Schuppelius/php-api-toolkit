@@ -55,6 +55,30 @@ class ClientRobustnessTest extends Test {
         $this->assertSame('30', $query['limit']);
     }
 
+    public function test_default_query_params_keep_repeated_uri_keys(): void {
+        $mock = new MockHandler([new Response(200)]);
+        $client = $this->makeClient($mock);
+        $client->setDefaultQueryParams(['api_version' => 'v1', 'include' => 'none']);
+
+        $client->get('/tasks?include=a&include=b&filter%5Bname%5D=x');
+
+        $request = $mock->getLastRequest();
+        $this->assertNotNull($request);
+        $this->assertSame('api_version=v1&include=a&include=b&filter%5Bname%5D=x', $request->getUri()->getQuery());
+    }
+
+    public function test_explicit_query_replaces_every_uri_value_of_its_name(): void {
+        $mock = new MockHandler([new Response(200)]);
+        $client = $this->makeClient($mock);
+        $client->setDefaultQueryParams(['api_version' => 'v1']);
+
+        $client->get('/tasks?tag=a&tag=b&page=2', ['query' => 'tag=c&api_version=v2']);
+
+        $request = $mock->getLastRequest();
+        $this->assertNotNull($request);
+        $this->assertSame('page=2&tag=c&api_version=v2', $request->getUri()->getQuery());
+    }
+
     public function test_connection_errors_are_retried(): void {
         $mock = new MockHandler([
             new ConnectException('DNS failure', new Request('GET', '/resource')),

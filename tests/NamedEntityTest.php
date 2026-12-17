@@ -271,7 +271,7 @@ class NamedEntityTest extends Test {
         $this->assertNotEquals($stringCheckers->getValues()[1], $stringCheckers->getFirstValue());
         $this->assertNotEquals($stringCheckers->getLastValue(), $stringCheckers->getFirstValue());
         $this->assertNotInstanceOf(StringChecker::class, $stringCheckers1->getFirstValue());
-        $this->assertEquals([null], $stringCheckers1->getValues());
+        $this->assertSame([], $stringCheckers1->getValues());
         $this->assertNull($stringCheckers1->getFirstValue());
         $this->assertNull($stringCheckers1->getLastValue());
     }

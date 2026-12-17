@@ -29,6 +29,12 @@ abstract class EndpointAbstract implements EndpointInterface {
     protected string $endpointPrefix = '';
     protected string $endpointSuffix = '';
 
+    /**
+     * Encodes the query of getContents() the OpenAPI way (style form, explode true)
+     * instead of with http_build_query(): see withQuery().
+     */
+    protected bool $openApiQuery = false;
+
     public function __construct(ApiClientInterface $client, ?LoggerInterface $logger = null) {
         $this->client = $client;
         $this->initializeLogger($logger);
@@ -43,10 +49,37 @@ abstract class EndpointAbstract implements EndpointInterface {
         if (is_null($urlPath)) {
             $urlPath = $this->getEndpointUrl();
         }
-        $queryString = http_build_query($queryParams);
-        $response = $this->client->get($urlPath . (empty($queryString) ? "" : "?{$queryString}"), $options);
 
-        return $this->handleResponse($response, $statusCode);
+        if ($this->openApiQuery) {
+            $uri = static::withQuery($urlPath, $queryParams);
+        } else {
+            $queryString = http_build_query($queryParams);
+            $uri = $urlPath . (empty($queryString) ? "" : "?{$queryString}");
+        }
+
+        return $this->handleResponse($this->client->get($uri, $options), $statusCode);
+    }
+
+    /**
+     * Appends query parameters following OpenAPI style form, explode true: a list
+     * repeats its key (include=a&include=b), booleans are written as true/false and
+     * null is dropped. http_build_query() would send include[0]=a and force=1, which
+     * such APIs reject or misread. Also usable for write paths and custom requests.
+     *
+     * @param array<string, mixed> $queryParams
+     */
+    protected static function withQuery(string $urlPath, array $queryParams): string {
+        $pairs = [];
+        foreach ($queryParams as $name => $value) {
+            foreach (is_array($value) && array_is_list($value) ? $value : [$value] as $item) {
+                $pair = http_build_query([$name => is_bool($item) ? ($item ? 'true' : 'false') : $item]);
+                if ($pair !== '') {
+                    $pairs[] = $pair;
+                }
+            }
+        }
+
+        return $pairs === [] ? $urlPath : $urlPath . (str_contains($urlPath, '?') ? '&' : '?') . implode('&', $pairs);
     }
 
     /**
