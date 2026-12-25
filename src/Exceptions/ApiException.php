@@ -104,6 +104,19 @@ class ApiException extends Exception {
     }
 
     /**
+     * Nimmt den Antwort-Body aus dem Log-Kontext, wenn er Geheimnisse tragen
+     * kann (Token-Endpunkte). getContent() liefert ihn dem Aufrufer weiter.
+     * Muss vor dem Protokollieren stehen, siehe deferLogging().
+     *
+     * @param string $note Was stattdessen im Log steht
+     */
+    public function withholdContentFromLog(string $note): static {
+        $this->logContext['response_content'] = $note;
+
+        return $this;
+    }
+
+    /**
      * Protokolliert die Exception genau einmal — mit der Stufe aus dem
      * Statuscode (4xx Warnung, sonst Fehler) oder der übergebenen.
      */

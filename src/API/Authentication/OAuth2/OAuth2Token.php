@@ -15,6 +15,7 @@ namespace APIToolkit\API\Authentication\OAuth2;
 use DateTimeImmutable;
 use DateTimeInterface;
 use InvalidArgumentException;
+use Throwable;
 
 /**
  * Immutable value object for an OAuth2 token set.
@@ -24,6 +25,9 @@ use InvalidArgumentException;
  * serializable representation for that purpose.
  */
 class OAuth2Token {
+    /** Upper bound for expires_in (ten years); beyond it the value is a mistake and may not even fit a date. */
+    private const MAX_LIFETIME = 315_360_000;
+
     protected string $accessToken;
     protected ?string $refreshToken;
     protected ?DateTimeImmutable $expiresAt;
@@ -132,11 +136,8 @@ class OAuth2Token {
             throw new InvalidArgumentException('Token response does not contain an access_token');
         }
 
-        $expiresAt = null;
-        if (isset($payload['expires_in']) && is_numeric($payload['expires_in'])) {
-            $modified = (new DateTimeImmutable)->modify(sprintf('+%d seconds', (int) $payload['expires_in']));
-            $expiresAt = $modified === false ? null : $modified;
-        }
+        $lifetime = self::parseLifetime($payload['expires_in'] ?? null);
+        $expiresAt = $lifetime === null ? null : (new DateTimeImmutable)->setTimestamp(time() + $lifetime);
 
         return new self(
             $payload['access_token'],
@@ -146,6 +147,19 @@ class OAuth2Token {
             isset($payload['token_type']) && is_string($payload['token_type']) && $payload['token_type'] !== '' ? $payload['token_type'] : 'Bearer',
             array_diff_key($payload, array_flip($standard))
         );
+    }
+
+    /**
+     * Read a duration in seconds the way token endpoints send it: as integer,
+     * float or numeric string. Negative values become 0, absurd ones are
+     * capped; null when the value is no number.
+     */
+    public static function parseLifetime(mixed $seconds): ?int {
+        if (!is_numeric($seconds)) {
+            return null;
+        }
+
+        return (int) max(0, min((float) $seconds, self::MAX_LIFETIME));
     }
 
     /**
@@ -170,7 +184,27 @@ class OAuth2Token {
     }
 
     /**
+     * Restore a token from a store. A damaged record is no token — the caller
+     * then authenticates anew instead of failing on every request.
+     */
+    public static function tryFromArray(mixed $data): ?self {
+        if (!is_array($data)) {
+            return null;
+        }
+
+        try {
+            return self::fromArray($data);
+        } catch (InvalidArgumentException) {
+            return null;
+        }
+    }
+
+    /**
+     * An unreadable expiry date counts as expired: the access token gets
+     * renewed, and a refresh token in the same record stays usable.
+     *
      * @param array<string, mixed> $data Representation produced by toArray()
+     * @throws InvalidArgumentException if the record holds no access token
      */
     public static function fromArray(array $data): self {
         if (!isset($data['access_token']) || !is_string($data['access_token']) || $data['access_token'] === '') {
@@ -179,7 +213,11 @@ class OAuth2Token {
 
         $expiresAt = null;
         if (isset($data['expires_at']) && is_string($data['expires_at']) && $data['expires_at'] !== '') {
-            $expiresAt = new DateTimeImmutable($data['expires_at']);
+            try {
+                $expiresAt = new DateTimeImmutable($data['expires_at']);
+            } catch (Throwable) {
+                $expiresAt = (new DateTimeImmutable)->setTimestamp(0);
+            }
         }
 
         return new self(

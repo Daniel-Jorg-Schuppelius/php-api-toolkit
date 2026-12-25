@@ -21,14 +21,18 @@ use RuntimeException;
  * Provider-neutral OAuth2 Authorization Code grant (RFC 6749 section 4.1).
  *
  * Builds the authorization URL for the browser redirect and exchanges
- * authorization codes / refresh tokens at the token endpoint. State
- * generation, state validation and token persistence remain the
- * responsibility of the consuming application.
+ * authorization codes / refresh tokens at the token endpoint. Keeping the
+ * state and the PKCE verifier until the callback and persisting the token
+ * remain the responsibility of the consuming application;
+ * generateState()/verifyState() and generatePkceVerifier() do the rest.
  *
  * Token endpoint mechanics (client authentication, error mapping,
  * throttling, retries incl. Retry-After) are shared via OAuth2GrantAbstract.
  */
 class OAuth2AuthorizationCodeGrant extends OAuth2GrantAbstract {
+    /** Parameters getAuthorizationUrl() sets itself; extra parameters must not replace them. */
+    private const RESERVED_PARAMS = ['client_id', 'response_type', 'state'];
+
     protected string $authorizeUrl;
     protected ?string $redirectUri;
     protected ?string $revocationUrl = null;
@@ -89,6 +93,23 @@ class OAuth2AuthorizationCodeGrant extends OAuth2GrantAbstract {
     }
 
     /**
+     * Generate an opaque CSRF token for the authorization request (43 chars
+     * base64url). The application keeps it in the session until the callback.
+     */
+    public static function generateState(): string {
+        return self::base64UrlEncode(random_bytes(32));
+    }
+
+    /**
+     * Compare the state of the callback with the one kept in the session, in
+     * constant time. False when either is missing: a callback without state
+     * must not match a session without one.
+     */
+    public static function verifyState(#[\SensitiveParameter] ?string $expected, #[\SensitiveParameter] ?string $received): bool {
+        return $expected !== null && $expected !== '' && $received !== null && hash_equals($expected, $received);
+    }
+
+    /**
      * Generate a PKCE code verifier (RFC 7636, 64 chars base64url).
      *
      * The application stores it (like the state) and passes it to both
@@ -108,22 +129,32 @@ class OAuth2AuthorizationCodeGrant extends OAuth2GrantAbstract {
     /**
      * Build the authorization URL the user is redirected to.
      *
-     * @param string $state Opaque CSRF token; the application must verify it on callback
+     * @param string $state Opaque CSRF token (see generateState()); the application must verify it on callback
      * @param array<int, string> $scopes Requested scopes (provider-specific separator: space)
-     * @param array<string, string> $extraParams Additional provider-specific query parameters
+     * @param array<string, string> $extraParams Additional provider-specific query parameters; client_id, response_type and state are reserved
+     * @param string|null $pkceVerifier Code verifier from generatePkceVerifier(): 43 to 128 unreserved characters (RFC 7636 section 4.1)
+     * @throws InvalidArgumentException if the state is empty, a reserved parameter is overridden or the verifier is malformed
      */
     public function getAuthorizationUrl(string $state, array $scopes = [], array $extraParams = [], ?string $pkceVerifier = null): string {
         if ($state === '') {
             throw new InvalidArgumentException('State must not be empty');
         }
 
-        $query = array_merge([
+        $reserved = array_intersect(self::RESERVED_PARAMS, array_keys($extraParams));
+        if ($reserved !== []) {
+            throw new InvalidArgumentException('Extra parameters must not override ' . implode(', ', $reserved));
+        }
+
+        $query = [
             'client_id' => $this->clientId,
             'response_type' => 'code',
             'state' => $state,
-        ], $extraParams);
+        ] + $extraParams;
 
         if ($pkceVerifier !== null) {
+            if (preg_match('/\A[A-Za-z0-9\-._~]{43,128}\z/', $pkceVerifier) !== 1) {
+                throw new InvalidArgumentException('PKCE verifier must be 43 to 128 unreserved characters — use generatePkceVerifier()');
+            }
             $query['code_challenge'] = self::pkceChallenge($pkceVerifier);
             $query['code_challenge_method'] = 'S256';
         }

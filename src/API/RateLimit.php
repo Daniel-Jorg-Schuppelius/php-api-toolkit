@@ -26,16 +26,15 @@ use Psr\Http\Message\ResponseInterface;
  * Missing fields are null.
  */
 class RateLimit {
+    /** Upper bound for a parsed delay (ten years) — larger values are not representable as a date everywhere. */
+    private const MAX_DELAY = 315_360_000;
+
     public function __construct(
         public readonly ?int $limit,
         public readonly ?int $remaining,
         public readonly ?DateTimeImmutable $resetAt,
     ) {}
 
-    /**
-     * Build a RateLimit from a response, or null when no rate-limit headers
-     * are present.
-     */
     /**
      * Header names per field, standard first, provider dialects after. The
      * request budget wins over the token budget: it is the one that gates the
@@ -49,6 +48,10 @@ class RateLimit {
         'reset' => ['x-ratelimit-reset', 'ratelimit-reset', 'x-ratelimit-reset-requests', 'x-ratelimit-reset-tokens', 'anthropic-ratelimit-requests-reset', 'anthropic-ratelimit-tokens-reset'],
     ];
 
+    /**
+     * Build a RateLimit from a response, or null when no rate-limit headers
+     * are present.
+     */
     public static function fromResponse(ResponseInterface $response): ?self {
         $limit = self::header($response, self::HEADERS['limit']);
         $remaining = self::header($response, self::HEADERS['remaining']);
@@ -122,7 +125,8 @@ class RateLimit {
      * Seconds to wait, from the many spellings a wait hint arrives in:
      * delta-seconds (`30`, also fractional `0.5`), Go durations (`1s`,
      * `6m0s`, `1h30m`, OpenAI) and absolute RFC 3339 / HTTP dates (Anthropic).
-     * Never negative; null when the value means nothing.
+     * Never negative and never above ten years; null when the value means
+     * nothing.
      */
     public static function parseDelaySeconds(string $value, ?int $now = null): ?int {
         $value = trim($value);
@@ -135,7 +139,7 @@ class RateLimit {
         if (is_numeric($value)) {
             // Fractional seconds are rounded up: waiting a hair too long is
             // free, waiting too little earns the next 429.
-            return max(0, (int) ceil((float) $value));
+            return self::wholeSeconds((float) $value);
         }
 
         if (preg_match('/^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)(?:s|ms))?$/i', $value, $m) === 1
@@ -145,11 +149,20 @@ class RateLimit {
                 $seconds = ((float) ($m[3] ?? 0)) / 1000;
             }
 
-            return max(0, (int) ceil($seconds));
+            return self::wholeSeconds($seconds);
         }
 
         $timestamp = strtotime($value);
 
-        return $timestamp === false ? null : max(0, $timestamp - $now);
+        return $timestamp === false ? null : self::wholeSeconds((float) ($timestamp - $now));
+    }
+
+    /** "1e999" is numeric but infinite: no usable hint, the caller falls back to its own backoff. */
+    private static function wholeSeconds(float $seconds): ?int {
+        if (!is_finite($seconds)) {
+            return null;
+        }
+
+        return (int) max(0, min(ceil($seconds), self::MAX_DELAY));
     }
 }

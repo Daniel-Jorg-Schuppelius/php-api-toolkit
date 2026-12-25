@@ -26,7 +26,7 @@ class Address extends NamedEntity {
 
     public function __construct(mixed $data = null, ?LoggerInterface $logger = null) {
         parent::__construct($data, $logger);
-        if (!isset($this->countryCode)) {
+        if ($data === null || !isset($this->countryCode)) {
             $this->countryCode = CountryCode::Germany;
         }
         $this->entityName = 'address';
@@ -77,24 +77,21 @@ class Address extends NamedEntity {
     }
 
     public function isValidZip(): bool {
-        if ($this->zip === null) {
-            return false;
-        }
-        return PostalCodeHelper::isValid($this->zip, $this->countryCode->value);
+        $zip = $this->getZip();
+
+        return $zip !== null && PostalCodeHelper::isValid($zip, $this->countryCode->value);
     }
 
     public function getFormattedZip(): ?string {
-        if ($this->zip === null) {
-            return null;
-        }
-        return PostalCodeHelper::format($this->zip, $this->countryCode->value);
+        $zip = $this->getZip();
+
+        return $zip === null ? null : PostalCodeHelper::format($zip, $this->countryCode->value);
     }
 
     public function getGermanState(): ?string {
-        if ($this->countryCode !== CountryCode::Germany || $this->zip === null) {
-            return null;
-        }
-        return PostalCodeHelper::getGermanState($this->zip);
+        $zip = $this->getZip();
+
+        return $this->countryCode === CountryCode::Germany && $zip !== null ? PostalCodeHelper::getGermanState($zip) : null;
     }
 
     public function getFullAddress(): string {

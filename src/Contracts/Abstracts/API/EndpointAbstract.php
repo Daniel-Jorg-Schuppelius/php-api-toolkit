@@ -19,6 +19,7 @@ use ERRORToolkit\Traits\ErrorLog;
 use InvalidArgumentException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Log\LoggerInterface;
+use Stringable;
 
 abstract class EndpointAbstract implements EndpointInterface {
     use ErrorLog;
@@ -271,6 +272,30 @@ abstract class EndpointAbstract implements EndpointInterface {
         }
 
         return $response->getBody()->getContents();
+    }
+
+    /**
+     * Encodes one value (ID, number, key) for use as a single URL path segment.
+     *
+     * Every value that ends up in a path goes through here: an ID such as
+     * "5/../../users" or "5?force=1" would otherwise address another resource.
+     * Slash, question mark and hash are percent-encoded; an empty value and the dot
+     * segments "." and ".." are rejected, because encoding does not neutralise them
+     * ("/invoices/" + "" is the list, not the invoice).
+     *
+     * @throws InvalidArgumentException if the value cannot be a path segment
+     */
+    protected static function pathSegment(string|int|Stringable $value): string {
+        $segment = trim((string) $value);
+
+        if ($segment === '' || $segment === '.' || $segment === '..') {
+            self::logErrorAndThrow(
+                InvalidArgumentException::class,
+                'Value is not usable as a URL path segment (Class: ' . static::class . ')'
+            );
+        }
+
+        return rawurlencode($segment);
     }
 
     protected function getEndpointUrl(): string {

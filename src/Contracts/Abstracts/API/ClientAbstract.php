@@ -12,24 +12,32 @@ declare(strict_types=1);
 
 namespace APIToolkit\Contracts\Abstracts\API;
 
-use APIToolkit\API\RateLimit;
-use APIToolkit\Contracts\Interfaces\API\{ApiClientInterface, AuthenticationInterface, RefreshableAuthenticationInterface, RequestAwareAuthenticationInterface};
+use APIToolkit\API\{LogRedactor, RateLimit};
+use APIToolkit\API\Transport\{Origin, RedirectGuard};
+use APIToolkit\Contracts\Interfaces\API\{ApiClientInterface, AuthenticationInterface, BodySigningAuthenticationInterface, RefreshableAuthenticationInterface, RequestAwareAuthenticationInterface};
 use APIToolkit\Exceptions\{ApiException, BadGatewayException, BadRequestException, ConflictException, ForbiddenException, GatewayTimeoutException, InternalServerErrorException, NotAcceptableException, NotAllowedException, NotFoundException, PaymentRequiredException, RequestTimeoutException, ServiceUnavailableException, TooManyRequestsException, UnauthorizedException, UnprocessableEntityException, UnsupportedMediaTypeException};
+use ERRORToolkit\Helper\ExceptionTrace;
 use ERRORToolkit\Traits\ErrorLog;
 use GuzzleHttp\Client as HttpClient;
 use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Psr7\{Uri, UriResolver};
 use InvalidArgumentException;
 use Psr\Http\Client\NetworkExceptionInterface;
-use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\{ResponseInterface, StreamInterface};
 use Psr\Log\{LogLevel, LoggerInterface};
 use RuntimeException;
+use Throwable;
 
 abstract class ClientAbstract implements ApiClientInterface {
     use ErrorLog;
 
     public const MIN_INTERVAL = 0.2;
 
-    /** Header names (lowercase) whose values are redacted before logging. */
+    /**
+     * Header names (lowercase) whose values are redacted before logging.
+     * LogRedactor additionally recognizes names by pattern (token, key,
+     * secret, auth, …); this list is for names that give nothing away.
+     */
     protected const SENSITIVE_HEADERS = [
         'authorization',
         'proxy-authorization',
@@ -40,7 +48,11 @@ abstract class ClientAbstract implements ApiClientInterface {
         'x-auth-token',
     ];
 
-    /** Query/form/json parameter names (lowercase) redacted before logging. */
+    /**
+     * Query/form/json parameter names (lowercase) redacted before logging, on
+     * top of the names LogRedactor recognizes by pattern (…_token, …_key,
+     * password, …).
+     */
     protected const SENSITIVE_PARAMS = [
         'access_token',
         'api_key',
@@ -52,15 +64,21 @@ abstract class ClientAbstract implements ApiClientInterface {
         'client_secret',
         'code',
         'code_verifier',
+        'device_code',
+        'id_token',
+        'key',
         'password',
         'private_key',
         'refresh_token',
+        's_pw',
         'secret',
+        'session_id',
+        'sessionid',
+        'sid',
         'signature',
         'token',
+        'user_code',
     ];
-
-    private const REDACTED = '[redacted]';
 
     /**
      * Per RFC als idempotent (oder safe) definierte HTTP-/WebDAV-Methoden —
@@ -103,6 +121,14 @@ abstract class ClientAbstract implements ApiClientInterface {
      */
     protected const PRE_SEND_CURL_ERRNOS = [5, 6, 7, 35];
 
+    /**
+     * cURL-Fehler, die ein weiterer Versuch nicht behebt, weil das Zertifikat nicht passt:
+     * 51/60 PEER_FAILED_VERIFICATION, 83 SSL_ISSUER_ERROR, 90 SSL_PINNEDPUBKEYNOTMATCH,
+     * 91 SSL_INVALIDCERTSTATUS, 98 SSL_CLIENTCERT. Guzzle 7 meldet sie als RequestException,
+     * Guzzle 8 als ConnectException, die sonst wiederholt würde.
+     */
+    private const CERTIFICATE_CURL_ERRNOS = [51, 60, 83, 90, 91, 98];
+
     protected bool $sleepAfterRequest;
     protected float $lastRequestTime = 0.0;
     protected float $requestInterval = 0.25;
@@ -117,6 +143,15 @@ abstract class ClientAbstract implements ApiClientInterface {
 
     /** @var array<string, string> */
     protected array $defaultHeaders = [];
+
+    /** @var array<int, string> Header names redacted in addition to SENSITIVE_HEADERS */
+    protected array $sensitiveHeaders = [];
+
+    /** @var array<int, string> Parameter names redacted in addition to SENSITIVE_PARAMS */
+    protected array $sensitiveParams = [];
+
+    /** @var array<int, string> Origins besides the base URL that may receive the credentials */
+    protected array $trustedOrigins = [];
 
     protected bool $verifySSL = true;
 
@@ -179,16 +214,16 @@ abstract class ClientAbstract implements ApiClientInterface {
      * Build the Guzzle configuration for a client the toolkit creates itself.
      *
      * Redirect following is bounded and kept strict (the request method is
-     * preserved on 301/302, the Referer is not forwarded). Guzzle strips the
-     * Authorization and Cookie headers on a cross-host redirect; custom auth
-     * header names (e.g. an API-key header) are NOT stripped by Guzzle — for
-     * APIs where that matters, disable redirect following with
-     * setFollowRedirects(false).
+     * preserved on 301/302, the Referer is not forwarded). The RedirectGuard
+     * in the handler stack keeps credentials and bodies with the origin of the
+     * first request: a redirect to another origin is only followed for
+     * GET/HEAD and without any credential header, one from https to http never.
      *
      * @return array<string, mixed>
      */
     protected function buildClientConfig(): array {
         return [
+            'handler' => RedirectGuard::stack(),
             'base_uri' => $this->baseUrl,
             'allow_redirects' => $this->followRedirects
                 ? ['max' => $this->maxRedirects, 'strict' => true, 'referer' => false]
@@ -228,10 +263,10 @@ abstract class ClientAbstract implements ApiClientInterface {
     /**
      * Enable/disable following of HTTP redirects and cap their number.
      *
-     * Disabling is recommended for APIs where a server-issued redirect must
-     * not carry a custom auth header (API key) to another host — Guzzle only
-     * strips Authorization/Cookie automatically. Only affects a client the
-     * toolkit created itself; an injected HTTP client keeps its own config.
+     * Credentials stay with the origin of the request either way (see
+     * buildClientConfig()); disable following when the caller has to see the
+     * redirect itself. Only affects a client the toolkit created itself; an
+     * injected HTTP client keeps its own config.
      *
      * @param bool $follow Whether to follow redirects
      * @param int  $maxRedirects Upper bound on redirects to follow (>= 1)
@@ -410,6 +445,59 @@ abstract class ClientAbstract implements ApiClientInterface {
     }
 
     /**
+     * Redact another header in the log, e.g. a key header whose name does not
+     * say so.
+     */
+    public function addSensitiveHeader(string $name): void {
+        $this->sensitiveHeaders[] = $name;
+    }
+
+    /** Redact another query, form or JSON parameter in the log. */
+    public function addSensitiveParam(string $name): void {
+        $this->sensitiveParams[] = $name;
+    }
+
+    /**
+     * Allow another origin (scheme, host, port) to receive the credentials of
+     * this client.
+     *
+     * Absolute request URIs that leave the base URL — typically a next-page or
+     * download link the server supplied — are sent without the authentication
+     * headers and without default headers/parameters that carry a secret. Name
+     * the origin here when an API really spreads over several hosts.
+     *
+     * @param string $url Any URL of that origin
+     */
+    public function addTrustedOrigin(string $url): void {
+        $uri = new Uri($url);
+        if ($uri->getScheme() === '' || $uri->getHost() === '') {
+            self::logErrorAndThrow(InvalidArgumentException::class, 'A trusted origin needs scheme and host');
+        }
+        $this->trustedOrigins[] = Origin::describe($uri);
+    }
+
+    /**
+     * Whether a request URI stays with the party this client's credentials
+     * belong to. Relative URIs do; absolute ones are compared by origin.
+     */
+    protected function isTrustedTarget(string $uri): bool {
+        $base = new Uri($this->baseUrl);
+        if ($base->getHost() === '') {
+            // Without an absolute base URL there is nothing to compare with — the caller supplies every target himself.
+            return true;
+        }
+
+        $target = UriResolver::resolve($base, new Uri($uri));
+        foreach ([$base, ...array_map(static fn (string $origin): Uri => new Uri($origin), $this->trustedOrigins)] as $origin) {
+            if (Origin::isSameParty($origin, $target)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
      * Enable or disable SSL certificate verification
      *
      * WARNING: Disabling SSL verification is insecure and should only be used
@@ -502,7 +590,7 @@ abstract class ClientAbstract implements ApiClientInterface {
     public function setProxy(?string $proxy): void {
         $this->proxy = $proxy;
         if ($proxy !== null) {
-            $this->logDebug("Proxy configured: " . self::stripUrlCredentials($proxy));
+            $this->logDebug("Proxy configured: " . $this->redactor()->uri($proxy));
         }
     }
 
@@ -588,9 +676,10 @@ abstract class ClientAbstract implements ApiClientInterface {
     }
 
     /**
-     * Register a response interceptor. It receives ($response, $method, $uri)
-     * after the response is received and may return a replacement response
-     * (e.g. a cache middleware turning a 304 into the cached 200).
+     * Register a response interceptor. It receives ($response, $method, $uri,
+     * $options) after the response is received and may return a replacement
+     * response (e.g. a cache middleware turning a 304 into the cached 200).
+     * $options are the options the request was sent with.
      */
     public function onResponse(callable $hook): void {
         $this->responseMiddleware[] = $hook;
@@ -615,8 +704,10 @@ abstract class ClientAbstract implements ApiClientInterface {
     /**
      * Route requests through a PSR-18 client (with PSR-17 factories) instead of
      * the internal Guzzle client. Pass null to revert to Guzzle. Supported
-     * options on this path: headers/query/json/form_params/body — per-request
-     * timeout/proxy/TLS-verify/multipart are Guzzle-only and ignored.
+     * options on this path: headers/query/json/form_params/body and basic
+     * auth. Timeouts and redirects are up to the PSR-18 client; options it
+     * would silently drop at a cost (multipart, sink, stream, proxy, a changed
+     * TLS verification, …) are refused with an InvalidArgumentException.
      */
     public function setPsr18Transport(
         ?\Psr\Http\Client\ClientInterface $client,
@@ -699,20 +790,56 @@ abstract class ClientAbstract implements ApiClientInterface {
             usleep($sleepTime);
         }
 
+        // Credentials belong to the base URL. A URI that leaves it (a link the
+        // server supplied) gets none of them, neither from the authentication
+        // nor from the defaults; what the caller passes explicitly stays.
+        $trusted = $this->isTrustedTarget($uri);
+        $redactor = $this->redactor();
+
         // Apply default headers first
-        if (!empty($this->defaultHeaders)) {
-            $options['headers'] = array_merge(
-                $this->defaultHeaders,
-                $options['headers'] ?? []
-            );
+        $defaultHeaders = $trusted
+            ? $this->defaultHeaders
+            : array_filter($this->defaultHeaders, static fn (string $name): bool => !$redactor->isSensitiveHeader($name), ARRAY_FILTER_USE_KEY);
+        if ($defaultHeaders !== []) {
+            $options['headers'] = array_merge($defaultHeaders, $options['headers'] ?? []);
         }
 
-        // Apply authentication headers if set (these override default headers)
+        // Apply default query parameters. Guzzle's "query" option replaces
+        // any query string already present in the URI, so the URI query moves
+        // into the option. It stays raw: parse_str() would collapse a repeated
+        // key (include=a&include=b) to its last value.
+        // Precedence: explicit options['query'] > URI query > defaults.
+        $defaultQueryParams = $trusted
+            ? $this->defaultQueryParams
+            : array_filter($this->defaultQueryParams, static fn (string $name): bool => !$redactor->isSensitiveParam($name), ARRAY_FILTER_USE_KEY);
+        if ($defaultQueryParams !== []) {
+            [$uri, $uriQuery] = array_pad(explode('?', $uri, 2), 2, '');
+
+            $explicitQuery = $options['query'] ?? null;
+            $explicitQuery = is_array($explicitQuery) ? http_build_query($explicitQuery, '', '&', PHP_QUERY_RFC3986) : (is_string($explicitQuery) ? $explicitQuery : '');
+            $explicitNames = self::queryNames($explicitQuery);
+            $uriNames = self::queryNames($uriQuery);
+
+            $parts = [http_build_query(array_diff_key($defaultQueryParams, $uriNames, $explicitNames), '', '&', PHP_QUERY_RFC3986)];
+            foreach (explode('&', $uriQuery) as $pair) {
+                if ($pair !== '' && !isset($explicitNames[self::queryName($pair)])) {
+                    $parts[] = $pair;
+                }
+            }
+            $parts[] = $explicitQuery;
+
+            $options['query'] = implode('&', array_filter($parts, static fn (string $part): bool => $part !== ''));
+        }
+
+        // Apply authentication headers if set (these override default headers).
+        // The query is final by now, so a signature covers it.
         $authHeaderNames = [];
         if ($this->authentication !== null) {
-            if ($this->authentication->isValid()) {
+            if (!$trusted) {
+                $this->logWarning("Sending {$method} request to " . $redactor->uri($uri) . ' without auth headers: the target is not the origin of the base URL. Use addTrustedOrigin() if the API spreads over several hosts.');
+            } elseif ($this->authentication->isValid()) {
                 $authHeaders = $this->authentication instanceof RequestAwareAuthenticationInterface
-                    ? $this->authentication->getAuthHeadersFor($method, $uri, $this->extractRequestBody($options))
+                    ? $this->authentication->getAuthHeadersFor($method, self::finalUri($uri, $options), $this->signableBody($options))
                     : $this->authentication->getAuthHeaders();
                 $authHeaderNames = array_keys($authHeaders);
                 $options['headers'] = array_merge(
@@ -720,11 +847,11 @@ abstract class ClientAbstract implements ApiClientInterface {
                     $authHeaders
                 );
             } else {
-                $this->logWarning("Authentication ({$this->authentication->getType()}) is set but not valid — sending {$method} request to " . self::sanitizeUriForLog($uri) . " without auth headers.");
+                $this->logWarning("Authentication ({$this->authentication->getType()}) is set but not valid — sending {$method} request to " . $redactor->uri($uri) . " without auth headers.");
             }
         }
 
-        $this->logDebug("Sending {$method} request to " . self::sanitizeUriForLog($uri) . ($sleepTime > 0 ? " (waited {$sleepTime} microseconds)" : ""), $this->sanitizeOptionsForLog($options, $authHeaderNames));
+        $this->logDebug("Sending {$method} request to " . $redactor->uri($uri) . ($sleepTime > 0 ? " (waited {$sleepTime} microseconds)" : ""), $this->sanitizeOptionsForLog($options, $authHeaderNames));
 
         // Client-wide defaults; an explicit per-request option wins so a
         // single long-running call can raise its timeout without touching
@@ -745,30 +872,6 @@ abstract class ClientAbstract implements ApiClientInterface {
                 $options['headers'] ?? [],
                 ['User-Agent' => $this->userAgent]
             );
-        }
-
-        // Apply default query parameters. Guzzle's "query" option replaces
-        // any query string already present in the URI, so the URI query moves
-        // into the option. It stays raw: parse_str() would collapse a repeated
-        // key (include=a&include=b) to its last value.
-        // Precedence: explicit options['query'] > URI query > defaults.
-        if (!empty($this->defaultQueryParams)) {
-            [$uri, $uriQuery] = array_pad(explode('?', $uri, 2), 2, '');
-
-            $explicitQuery = $options['query'] ?? null;
-            $explicitQuery = is_array($explicitQuery) ? http_build_query($explicitQuery, '', '&', PHP_QUERY_RFC3986) : (is_string($explicitQuery) ? $explicitQuery : '');
-            $explicitNames = self::queryNames($explicitQuery);
-            $uriNames = self::queryNames($uriQuery);
-
-            $parts = [http_build_query(array_diff_key($this->defaultQueryParams, $uriNames, $explicitNames), '', '&', PHP_QUERY_RFC3986)];
-            foreach (explode('&', $uriQuery) as $pair) {
-                if ($pair !== '' && !isset($explicitNames[self::queryName($pair)])) {
-                    $parts[] = $pair;
-                }
-            }
-            $parts[] = $explicitQuery;
-
-            $options['query'] = implode('&', array_filter($parts, static fn (string $part): bool => $part !== ''));
         }
 
         // Request middleware may mutate the options or short-circuit the call
@@ -799,7 +902,7 @@ abstract class ClientAbstract implements ApiClientInterface {
         // Response middleware may replace the response (e.g. turn a conditional
         // 304 into the cached 200).
         foreach ($this->responseMiddleware as $hook) {
-            $result = $hook($response, $method, $uri);
+            $result = $hook($response, $method, $uri, $options);
             if ($result instanceof ResponseInterface) {
                 $response = $result;
             }
@@ -820,17 +923,72 @@ abstract class ClientAbstract implements ApiClientInterface {
     }
 
     /**
+     * The request URI including its final query string, exactly as the
+     * transport sends it. Guzzle's "query" option replaces the query of the URI.
+     *
+     * @param array<string, mixed> $options
+     */
+    private static function finalUri(string $uri, array $options): string {
+        $query = $options['query'] ?? null;
+        if (is_array($query)) {
+            $query = http_build_query($query, '', '&', PHP_QUERY_RFC3986);
+        }
+        if (!is_string($query)) {
+            return $uri;
+        }
+
+        $path = explode('?', $uri, 2)[0];
+
+        return $query === '' ? $path : $path . '?' . $query;
+    }
+
+    /**
+     * Body for the signature. A body that cannot be read beforehand is an
+     * error when the signature claims to cover it.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function signableBody(array $options): ?string {
+        $body = $this->extractRequestBody($options);
+
+        if ($body === null && $this->authentication instanceof BodySigningAuthenticationInterface
+            && (isset($options['body']) || isset($options['multipart']))) {
+            self::logErrorAndThrow(
+                InvalidArgumentException::class,
+                "Authentication ({$this->authentication->getType()}) signs the request body, but a multipart or non-seekable body cannot be read before sending. Pass the body as a string."
+            );
+        }
+
+        return $body;
+    }
+
+    /**
      * Extract the raw request body from Guzzle options for request-aware
      * authentication (e.g. HMAC signatures over the payload).
      *
-     * Mirrors Guzzle's own behavior: an explicit string "body" is used as-is,
-     * a "json" option is encoded exactly like Guzzle encodes it.
+     * Mirrors Guzzle's own behavior: a "body" is used as-is, "json" and
+     * "form_params" are encoded exactly like Guzzle encodes them. Null means
+     * there is no body, or it cannot be read without consuming it (multipart,
+     * non-seekable stream).
      *
      * @param array<string, mixed> $options
      */
     protected function extractRequestBody(array $options): ?string {
-        if (isset($options['body']) && is_string($options['body'])) {
-            return $options['body'];
+        $body = $options['body'] ?? null;
+        if (is_string($body)) {
+            return $body;
+        }
+        if ($body instanceof StreamInterface && $body->isSeekable()) {
+            $contents = (string) $body;
+            $body->rewind();
+
+            return $contents;
+        }
+        if (is_resource($body) && stream_get_meta_data($body)['seekable']) {
+            $contents = stream_get_contents($body, -1, 0);
+            rewind($body);
+
+            return $contents === false ? null : $contents;
         }
 
         if (array_key_exists('json', $options)) {
@@ -839,39 +997,53 @@ abstract class ClientAbstract implements ApiClientInterface {
             return $encoded === false ? null : $encoded;
         }
 
+        if (isset($options['form_params']) && is_array($options['form_params'])) {
+            return http_build_query($options['form_params'], '', '&');
+        }
+
         return null;
+    }
+
+    /**
+     * Redactor with the names this client considers secret: the class lists,
+     * names added at runtime and the header names of the authentication.
+     *
+     * @param array<int, string> $extraSensitiveHeaders
+     */
+    protected function redactor(array $extraSensitiveHeaders = []): LogRedactor {
+        return new LogRedactor(
+            [...static::SENSITIVE_HEADERS, ...$this->sensitiveHeaders, ...$extraSensitiveHeaders],
+            [...static::SENSITIVE_PARAMS, ...$this->sensitiveParams],
+            [$this->idempotencyHeader]
+        );
     }
 
     /**
      * Replace credentials in request options before they reach a log sink.
      *
-     * Covers sensitive headers, Guzzle's "auth" option and known secret
-     * parameter names in query/form_params/json; everything else is kept
-     * verbatim so the debug value of the context survives.
+     * Covers sensitive headers, Guzzle's "auth" option and secret parameters
+     * in query/form_params/json/multipart; everything else is kept verbatim so
+     * the debug value of the context survives.
      *
      * @param array<string, mixed> $options
      * @param array<int, string> $extraSensitiveHeaders
      * @return array<string, mixed>
      */
     protected function sanitizeOptionsForLog(array $options, array $extraSensitiveHeaders = []): array {
-        // Auth implementations may use arbitrary (non-standard) header names;
-        // those are passed in here so a custom key header is redacted even when
-        // its name is not on the static SENSITIVE_HEADERS allowlist.
-        $sensitiveHeaders = static::SENSITIVE_HEADERS;
-        foreach ($extraSensitiveHeaders as $name) {
-            $sensitiveHeaders[] = strtolower((string) $name);
-        }
+        // Auth implementations may use header names that match no pattern;
+        // those are passed in here so a custom key header is redacted too.
+        $redactor = $this->redactor($extraSensitiveHeaders);
 
         if (isset($options['headers']) && is_array($options['headers'])) {
-            foreach (array_keys($options['headers']) as $name) {
-                if (in_array(strtolower((string) $name), $sensitiveHeaders, true)) {
-                    $options['headers'][$name] = self::REDACTED;
-                }
-            }
+            $options['headers'] = $redactor->headers($options['headers']);
         }
 
         if (array_key_exists('auth', $options)) {
-            $options['auth'] = self::REDACTED;
+            $options['auth'] = LogRedactor::PLACEHOLDER;
+        }
+
+        if (isset($options['proxy']) && is_string($options['proxy'])) {
+            $options['proxy'] = $redactor->uri($options['proxy']);
         }
 
         // A raw string body (also the payload signed by request-aware auth) may
@@ -881,14 +1053,24 @@ abstract class ClientAbstract implements ApiClientInterface {
             $options['body'] = '[raw body, ' . strlen($options['body']) . ' bytes]';
         }
 
-        // Redact secret multipart fields by their declared name.
+        // An object in "json" is encoded by Guzzle later; its fields cannot be checked by name here.
+        if (isset($options['json']) && is_object($options['json'])) {
+            $options['json'] = '[' . get_debug_type($options['json']) . ']';
+        }
+
+        // Redact secret multipart fields by their declared name; an uploaded file is described, never logged.
         if (isset($options['multipart']) && is_array($options['multipart'])) {
             foreach ($options['multipart'] as $index => $part) {
-                if (
-                    is_array($part) && isset($part['name']) && is_string($part['name'])
-                    && in_array(strtolower($part['name']), static::SENSITIVE_PARAMS, true)
-                ) {
-                    $options['multipart'][$index]['contents'] = self::REDACTED;
+                if (!is_array($part)) {
+                    continue;
+                }
+                $contents = $part['contents'] ?? null;
+                if (isset($part['name']) && is_string($part['name']) && $redactor->isSensitiveParam($part['name'])) {
+                    $options['multipart'][$index]['contents'] = LogRedactor::PLACEHOLDER;
+                } elseif (is_string($contents) && isset($part['filename'])) {
+                    $options['multipart'][$index]['contents'] = '[file, ' . strlen($contents) . ' bytes]';
+                } elseif ($contents !== null && !is_scalar($contents)) {
+                    $options['multipart'][$index]['contents'] = '[' . get_debug_type($contents) . ']';
                 }
             }
         }
@@ -900,7 +1082,7 @@ abstract class ClientAbstract implements ApiClientInterface {
 
         foreach (['query', 'form_params', 'json'] as $section) {
             if (isset($options[$section]) && is_array($options[$section])) {
-                $options[$section] = self::redactSensitiveParams($options[$section]);
+                $options[$section] = $redactor->params($options[$section]);
             }
         }
 
@@ -909,37 +1091,11 @@ abstract class ClientAbstract implements ApiClientInterface {
 
     /**
      * Redact secrets embedded in a request URI before it is written to a log
-     * message: strips userinfo (user:pass@) and redacts known-sensitive query
-     * parameters (the same names as SENSITIVE_PARAMS).
+     * message. Knows the class lists only; prefer redactor()->uri(), which
+     * also knows names added with addSensitiveParam().
      */
     protected static function sanitizeUriForLog(string $uri): string {
-        $uri = self::stripUrlCredentials($uri);
-
-        $parts = explode('?', $uri, 2);
-        if (!isset($parts[1]) || $parts[1] === '') {
-            return $uri;
-        }
-
-        parse_str($parts[1], $query);
-        $query = self::redactSensitiveParams($query);
-
-        return $parts[0] . '?' . http_build_query($query);
-    }
-
-    /**
-     * @param array<array-key, mixed> $params
-     * @return array<array-key, mixed>
-     */
-    private static function redactSensitiveParams(array $params): array {
-        foreach ($params as $name => $value) {
-            if (is_string($name) && in_array(strtolower($name), static::SENSITIVE_PARAMS, true)) {
-                $params[$name] = self::REDACTED;
-            } elseif (is_array($value)) {
-                $params[$name] = self::redactSensitiveParams($value);
-            }
-        }
-
-        return $params;
+        return (new LogRedactor(static::SENSITIVE_HEADERS, static::SENSITIVE_PARAMS))->uri($uri);
     }
 
     /**
@@ -962,11 +1118,6 @@ abstract class ClientAbstract implements ApiClientInterface {
         $bracket = strpos($name, '[');
 
         return $bracket !== false && $bracket > 0 ? substr($name, 0, $bracket) : $name;
-    }
-
-    /** Strip the userinfo part (user:pass@) from a URL for logging. */
-    private static function stripUrlCredentials(string $url): string {
-        return preg_replace('~^(?:([a-z][a-z0-9+.\-]*://))?[^/@]+@~i', '$1', $url) ?? $url;
     }
 
     protected function handleErrorResponse(ResponseInterface $response): never {
@@ -1018,19 +1169,26 @@ abstract class ClientAbstract implements ApiClientInterface {
      * Idempotente Methoden (inkl. WebDAV: PROPFIND, MKCOL, MOVE, …) retryen
      * unverändert wie bisher.
      *
+     * Entscheidet die API anders als das Verb — ein PUT, das anlegt und beim
+     * zweiten Mal 409 liefert oder doppelt bucht —, sagt der Aufrufer es mit
+     * der Request-Option ['idempotent' => false]. Der Request zählt dann wie
+     * ein POST. ['idempotent' => true] stuft umgekehrt einen lesenden POST
+     * (Suche) als wiederholbar ein.
+     *
      * @param array<string, mixed> $options
      */
     protected function requestWithRetry(string $method, string $uri, array $options = []): ResponseInterface {
         // Toolkit-interne Option abräumen, bevor sie Guzzle erreicht.
         $retryNonIdempotent = (bool) ($options['retry_non_idempotent'] ?? $this->retryNonIdempotent);
-        unset($options['retry_non_idempotent']);
+        $idempotent = (bool) ($options['idempotent'] ?? $this->isIdempotentMethod($method));
+        unset($options['retry_non_idempotent'], $options['idempotent']);
 
         // Resolve the idempotency key once, before the retry loop, so every
         // attempt sends the same key.
         $options = $this->applyIdempotencyKey($method, $options);
 
         // Ein Idempotency-Key macht auch ein POST wiederholbar.
-        $retrySafe = $retryNonIdempotent || $this->isIdempotentMethod($method) || $this->hasIdempotencyKey($options);
+        $retrySafe = $retryNonIdempotent || $idempotent || $this->hasIdempotencyKey($options);
 
         $attempt = 0;
         $authRefreshTried = false;
@@ -1041,9 +1199,9 @@ abstract class ClientAbstract implements ApiClientInterface {
             } catch (UnauthorizedException $e) {
                 // Self-healing for server-side token invalidation: refresh
                 // the credentials once and retry, then propagate the 401.
-                if (!$authRefreshTried && $this->authentication instanceof RefreshableAuthenticationInterface && $this->authentication->refresh()) {
+                if (!$authRefreshTried && $this->isTrustedTarget($uri) && $this->refreshCredentials()) {
                     $authRefreshTried = true;
-                    $this->logWarning("Received 401 for {$method} {$uri} — credentials refreshed, retrying once.");
+                    $this->logWarning("Received 401 for {$method} " . $this->redactor()->uri($uri) . ' — credentials refreshed, retrying once.');
                     continue;
                 }
 
@@ -1064,7 +1222,7 @@ abstract class ClientAbstract implements ApiClientInterface {
                 if (!$retrySafe && !$this->isPreSendConnectFailure($e)) {
                     // Der Request war (möglicherweise) schon beim Server — ein
                     // Retry könnte die Wirkung doppelt ausführen.
-                    $this->logWarning("Kein Retry für nicht-idempotentes {$method} " . self::sanitizeUriForLog($uri) . ' nach gesendetem Request — Opt-in über retry_non_idempotent oder einen Idempotency-Key.');
+                    $this->logWarning("Kein Retry für nicht-idempotentes {$method} " . $this->redactor()->uri($uri) . ' nach gesendetem Request — Opt-in über retry_non_idempotent oder einen Idempotency-Key.');
                     $this->logFailure($e);
                     throw $e;
                 }
@@ -1085,8 +1243,8 @@ abstract class ClientAbstract implements ApiClientInterface {
                 $delay = $this->resolveRetryDelay($attempt, $response);
                 $this->logWarning("Retrying {method} {uri} after retryable error: {message} (attempt {attempt} of {maxRetries}, waiting {delay}s)", [
                     'method' => $method,
-                    'uri' => self::sanitizeUriForLog($uri),
-                    'message' => $e->getMessage(),
+                    'uri' => $this->redactor()->uri($uri),
+                    'message' => $this->redactor()->text($e->getMessage()),
                     'attempt' => $attempt,
                     'maxRetries' => $this->maxRetries,
                     'delay' => $delay,
@@ -1102,18 +1260,62 @@ abstract class ClientAbstract implements ApiClientInterface {
 
         self::logErrorAndThrow(
             RuntimeException::class,
-            "Max retries reached for {$method} request to {$uri}"
+            "Max retries reached for {$method} request to " . $this->redactor()->uri($uri)
         );
     }
 
-    /** Endgültiger Fehlschlag: ApiExceptions über ihr eigenes log() (einmalig), Transportfehler als Fehler. */
-    private function logFailure(\Throwable $e, ?string $level = null): void {
+    /**
+     * Einmaliger Versuch, die Zugangsdaten nach einem 401 zu erneuern. Wirft
+     * nie: der Aufrufer soll den 401 sehen, nicht den Fehler der Erneuerung.
+     */
+    private function refreshCredentials(): bool {
+        if (!$this->authentication instanceof RefreshableAuthenticationInterface) {
+            return false;
+        }
+
+        try {
+            return $this->authentication->refresh();
+        } catch (Throwable $e) {
+            $this->logFailure($e);
+
+            return false;
+        }
+    }
+
+    /** Endgültiger Fehlschlag: ApiExceptions über ihr eigenes log() (einmalig), alles andere als Fehler. */
+    private function logFailure(Throwable $e, ?string $level = null): void {
         if ($e instanceof ApiException) {
             $e->log($level);
 
             return;
         }
-        self::logException($e, $level ?? LogLevel::ERROR);
+
+        $context = $this->describeThrowable($e);
+        self::logError("{$context['exception']}: {$context['message']} in {$context['file']}:{$context['line']}", $context);
+    }
+
+    /**
+     * Log-Kontext wie ErrorLog::logException(), aber ohne Geheimnisse:
+     * Transportfehler nennen die volle URL samt Query in ihrer Meldung.
+     *
+     * @return array{exception: string, message: string, code: int|string, file: string, line: int, trace: string, previous?: array<string, mixed>}
+     */
+    private function describeThrowable(Throwable $e): array {
+        $redactor = $this->redactor();
+        $context = [
+            'exception' => $e::class,
+            'message' => $redactor->text($e->getMessage()),
+            'code' => $e->getCode(),
+            'file' => $e->getFile(),
+            'line' => $e->getLine(),
+            'trace' => $redactor->text(ExceptionTrace::toString($e)),
+        ];
+
+        if ($e->getPrevious() !== null) {
+            $context['previous'] = $this->describeThrowable($e->getPrevious());
+        }
+
+        return $context;
     }
 
     /**
@@ -1174,7 +1376,7 @@ abstract class ClientAbstract implements ApiClientInterface {
      * MockHandler, Stream-Handler), gilt der Fehlschlag als nicht
      * unterscheidbar → kein Retry.
      */
-    protected function isPreSendConnectFailure(\Throwable $e): bool {
+    protected function isPreSendConnectFailure(Throwable $e): bool {
         if (!$e instanceof ConnectException) {
             return false;
         }
@@ -1258,10 +1460,18 @@ abstract class ClientAbstract implements ApiClientInterface {
      *
      * A 429 whose body says the QUOTA is exhausted (not the rate window) is
      * not: the budget stays spent no matter how long we wait, and each retry
-     * only burns time and money. Subclasses may widen or narrow this.
+     * only burns time and money. A rejected certificate stays rejected, too.
+     * Subclasses may widen or narrow this.
      */
-    protected function shouldRetry(\Throwable $e): bool {
-        return !($e instanceof TooManyRequestsException && $e->isQuotaExhausted());
+    protected function shouldRetry(Throwable $e): bool {
+        if ($e instanceof TooManyRequestsException) {
+            return !$e->isQuotaExhausted();
+        }
+
+        // Guzzle 8 nennt den cURL-Fehler nur noch in der Meldung.
+        return !($e instanceof ConnectException
+            && preg_match('/^cURL error (\d+):/', $e->getMessage(), $match) === 1
+            && in_array((int) $match[1], self::CERTIFICATE_CURL_ERRNOS, true));
     }
 
     /**
@@ -1271,7 +1481,10 @@ abstract class ClientAbstract implements ApiClientInterface {
      * plus the fractional-seconds and Go-duration dialects some AI providers
      * put there). When Retry-After is missing, the rate-limit reset headers
      * (`x-ratelimit-reset-requests: 6m0s`, `anthropic-…-reset: RFC 3339`)
-     * serve as the fallback hint — several AI APIs send only those.
+     * serve as the fallback hint — several AI APIs send only those. They count
+     * only when the budget is the reason for the failure: many APIs send them
+     * with every response, and a brief 502 must not wait for the window to
+     * reset.
      *
      * @return int|null Seconds to wait, or null if absent/unparseable
      */
@@ -1285,6 +1498,11 @@ abstract class ClientAbstract implements ApiClientInterface {
             return RateLimit::parseDelaySeconds($value);
         }
 
-        return RateLimit::fromResponse($response)?->secondsUntilReset();
+        $rateLimit = RateLimit::fromResponse($response);
+        if ($rateLimit === null || ($response->getStatusCode() !== 429 && !$rateLimit->isExhausted())) {
+            return null;
+        }
+
+        return $rateLimit->secondsUntilReset();
     }
 }

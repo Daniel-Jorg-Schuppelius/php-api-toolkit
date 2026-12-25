@@ -12,7 +12,7 @@ declare(strict_types=1);
 
 namespace APIToolkit\API\Authentication;
 
-use APIToolkit\Contracts\Interfaces\API\RequestAwareAuthenticationInterface;
+use APIToolkit\Contracts\Interfaces\API\BodySigningAuthenticationInterface;
 use InvalidArgumentException;
 
 /**
@@ -27,8 +27,12 @@ use InvalidArgumentException;
  * and sent alongside the key id and timestamp in configurable headers. The
  * timestamp lets the server reject replays; the body hash binds the signature
  * to the payload.
+ *
+ * ClientAbstract passes the URI as the caller gave it, completed by the final
+ * query string (query option and default parameters). A multipart or
+ * non-seekable body cannot be hashed before sending and is refused.
  */
-class HmacAuthentication implements RequestAwareAuthenticationInterface {
+class HmacAuthentication implements BodySigningAuthenticationInterface {
     private string $keyId;
     private string $secret;
     private string $algorithm;

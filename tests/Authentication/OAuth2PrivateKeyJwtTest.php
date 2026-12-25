@@ -15,6 +15,7 @@ use GuzzleHttp\{Client as HttpClient, HandlerStack};
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\Psr7\Response;
 use InvalidArgumentException;
+use OpenSSLCertificateSigningRequest;
 use RuntimeException;
 use Tests\Contracts\Test;
 
@@ -39,7 +40,7 @@ class OAuth2PrivateKeyJwtTest extends Test {
         self::$publicKeyPem = $details !== false ? $details['key'] : null;
 
         $csr = openssl_csr_new(['commonName' => 'api-toolkit-test'], $key);
-        $cert = $csr !== false ? openssl_csr_sign($csr, null, $key, 1) : false;
+        $cert = $csr instanceof OpenSSLCertificateSigningRequest ? openssl_csr_sign($csr, null, $key, 1) : false;
         if ($cert !== false) {
             openssl_x509_export($cert, $certificatePem);
             self::$certificatePem = $certificatePem;

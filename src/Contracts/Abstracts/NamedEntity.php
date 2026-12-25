@@ -12,7 +12,7 @@ declare(strict_types=1);
 
 namespace APIToolkit\Contracts\Abstracts;
 
-use APIToolkit\Contracts\Interfaces\NamedEntityInterface;
+use APIToolkit\Contracts\Interfaces\{NamedEntityInterface, NamedValueInterface};
 use APIToolkit\Entities\ID;
 use BackedEnum;
 use DateTime;
@@ -23,8 +23,11 @@ use Psr\Log\LoggerInterface;
 use Reflection;
 use ReflectionClass;
 use ReflectionNamedType;
+use ReflectionType;
 use stdClass;
+use Stringable;
 use Throwable;
+use TypeError;
 use UnexpectedValueException;
 
 abstract class NamedEntity implements NamedEntityInterface {
@@ -80,7 +83,9 @@ abstract class NamedEntity implements NamedEntityInterface {
         $reflectionClass = new ReflectionClass($this);
 
         foreach ($data as $key => $val) {
-            if (is_numeric($key) || !$reflectionClass->hasProperty($key)) {
+            // entityName and valueClassName steer the hydration itself (valueClassName is instantiated). They are
+            // no data, even when a subclass redeclares them — a payload must never choose the class to create.
+            if (is_numeric($key) || property_exists(self::class, $key) || !$reflectionClass->hasProperty($key)) {
                 $this->logDebug("The property $key does not exist in " . static::class);
                 continue;
             }
@@ -93,11 +98,34 @@ abstract class NamedEntity implements NamedEntityInterface {
             } elseif ($type instanceof ReflectionNamedType) {
                 $this->handleBasicType($key, $val, $type);
             } else {
-                $this->{$key} = $val;
+                $this->assignRaw($key, $val, $type);
             }
         }
 
         return $this;
+    }
+
+    /**
+     * Assign a value no conversion applies to. A payload of the wrong shape
+     * is an error in the data and gets reported as one — a TypeError would
+     * pass every catch (Exception) and end a whole sync run.
+     */
+    private function assignRaw(string $key, mixed $val, ?ReflectionType $type): void {
+        try {
+            $this->{$key} = $val;
+        } catch (TypeError) {
+            $this->rejectValue($key, $type, "Invalid value for $key: expected $type, got " . get_debug_type($val) . '.');
+        }
+    }
+
+    /** A value that does not fit: null when the property allows it, an error otherwise. */
+    private function rejectValue(string $key, ?ReflectionType $type, string $message): void {
+        if ($type !== null && !$type->allowsNull()) {
+            self::logErrorAndThrow(UnexpectedValueException::class, $message);
+        }
+
+        self::logError($message);
+        $this->{$key} = null;
     }
 
     protected function handleBasicType(string $key, mixed $val, ReflectionNamedType $type): void {
@@ -117,12 +145,20 @@ abstract class NamedEntity implements NamedEntityInterface {
                 $val = self::normalizeDecimalString($val);
             }
 
-            $this->{$key} = filter_var($val, $filterMap[$typeName], FILTER_NULL_ON_FAILURE);
+            $filtered = filter_var($val, $filterMap[$typeName], FILTER_NULL_ON_FAILURE);
 
-            if (is_null($this->{$key})) {
-                $this->logError("Invalid $typeName value for $key.");
+            if (is_null($filtered)) {
+                $this->rejectValue($key, $type, "Invalid $typeName value for $key.");
+            } else {
+                $this->{$key} = $filtered;
             }
         } elseif ($typeName === 'string' && !is_string($val) && !is_null($val)) {
+            if (!is_scalar($val) && !$val instanceof Stringable) {
+                $this->rejectValue($key, $type, "Invalid string value for $key: " . get_debug_type($val) . '.');
+
+                return;
+            }
+
             if (is_bool($val)) {
                 $this->{$key} = $val ? 'true' : 'false';
             } else {
@@ -141,7 +177,7 @@ abstract class NamedEntity implements NamedEntityInterface {
                 );
             }
 
-            $this->{$key} = $val; // Fallback für nicht unterstützte Typen oder null
+            $this->assignRaw($key, $val, $type); // Fallback für nicht unterstützte Typen oder null
         }
     }
 
@@ -209,11 +245,19 @@ abstract class NamedEntity implements NamedEntityInterface {
         }
     }
 
+    /**
+     * Prepare an entity created without data. Nested entities and collections
+     * become empty objects. A nullable enum, ID or date stays null: any value
+     * put there would be an invented one, and toArray() would send it.
+     */
     protected function initialize(): void {
         foreach ($this->getEntityProperties() as $name => $property) {
             if ($property['type'] instanceof ReflectionNamedType && !$property['type']->isBuiltin()) {
+                $carriesValue = is_subclass_of($property['valueClass'], BackedEnum::class) || is_subclass_of($property['valueClass'], NamedValueInterface::class);
 
-                if (is_subclass_of($property['valueClass'], BackedEnum::class)) {
+                if ($carriesValue && $property['allowsNull']) {
+                    $this->{$name} = null;
+                } elseif (is_subclass_of($property['valueClass'], BackedEnum::class)) {
                     $cases = $property['valueClass']::cases();
                     if ($cases !== []) {
                         $this->{$name} = $property['valueClass']::from($cases[0]->value);

@@ -10,10 +10,14 @@
 
 namespace Tests;
 
+use APIToolkit\API\Authentication\HmacAuthentication;
 use APIToolkit\Contracts\Abstracts\API\ClientAbstract;
 use APIToolkit\Contracts\Interfaces\API\RequestAwareAuthenticationInterface;
-use GuzzleHttp\Client as HttpClient;
+use GuzzleHttp\{Client as HttpClient, HandlerStack};
+use GuzzleHttp\Handler\MockHandler;
+use GuzzleHttp\Psr7\{Response, Utils};
 use InvalidArgumentException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Http\Message\ResponseInterface;
 use Tests\Contracts\Test;
@@ -87,6 +91,54 @@ class ClientRequestAwareAuthTest extends Test {
         $lastRequest = $auth->lastRequest;
         $this->assertNotNull($lastRequest);
         $this->assertSame(json_encode(['a' => 1, 'b' => 'x']), $lastRequest['body']);
+    }
+
+    /** @return array<string, array{string, array<string, mixed>}> */
+    public static function signedRequests(): array {
+        return [
+            'form' => ['/pay', ['form_params' => ['iban' => 'DE00', 'betrag' => '1 000,50']]],
+            'json' => ['/pay', ['json' => ['iban' => 'DE00']]],
+            'stream' => ['/pay', ['body' => Utils::streamFor('aus dem stream')]],
+            'query option' => ['/pay', ['query' => ['name' => 'a b', 'ids' => [1, 2]]]],
+            'query in the uri' => ['/pay?x=1', []],
+            'option replaces uri query' => ['/pay?x=1', ['query' => 'y=2']],
+        ];
+    }
+
+    /**
+     * Paket-Vollscan 2026-12-25, api-15: signiert wird, was wirklich gesendet wird.
+     *
+     * @param array<string, mixed> $options
+     */
+    #[DataProvider('signedRequests')]
+    public function test_signature_covers_the_request_as_sent(string $uri, array $options): void {
+        foreach ([[], ['mandant' => '7']] as $defaultQuery) {
+            $mock = new MockHandler([new Response(200)]);
+            $client = new class('https://api.example.com', null, false, new HttpClient(['handler' => HandlerStack::create($mock)])) extends ClientAbstract {};
+            $client->setAuthentication(new HmacAuthentication('kid', 'secret'));
+            $client->setDefaultQueryParams($defaultQuery);
+            $client->post($uri, $options);
+
+            $sent = $mock->getLastRequest();
+            $this->assertNotNull($sent);
+            $canonical = implode("\n", ['POST', $sent->getUri()->getPath() . ($sent->getUri()->getQuery() === '' ? '' : '?' . $sent->getUri()->getQuery()), $sent->getHeaderLine('X-Timestamp'), hash('sha256', (string) $sent->getBody())]);
+
+            $this->assertSame(hash_hmac('sha256', $canonical, 'secret'), $sent->getHeaderLine('X-Signature'));
+        }
+    }
+
+    public function test_body_that_cannot_be_signed_is_refused(): void {
+        $mock = new MockHandler([new Response(200), new Response(200)]);
+        $client = new class('https://api.example.com', null, false, new HttpClient(['handler' => HandlerStack::create($mock)])) extends ClientAbstract {};
+        $upload = ['multipart' => [['name' => 'file', 'contents' => 'x']]];
+
+        // Eine Signatur ohne Anspruch auf den Body bleibt möglich.
+        $client->setAuthentication($this->requestAwareAuth());
+        $client->post('/upload', $upload);
+
+        $client->setAuthentication(new HmacAuthentication('kid', 'secret'));
+        $this->expectException(InvalidArgumentException::class);
+        $client->post('/upload', $upload);
     }
 
     public function test_per_request_timeout_overrides_client_default(): void {

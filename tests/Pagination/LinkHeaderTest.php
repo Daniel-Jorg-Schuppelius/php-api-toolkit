@@ -59,4 +59,21 @@ class LinkHeaderTest extends Test {
 
         $this->assertSame('https://api.example.com/items?page=3', LinkHeader::fromResponse($response)['next'] ?? null);
     }
+
+    public function test_commas_and_semicolons_inside_the_target_do_not_split(): void {
+        $this->assertSame([
+            'next' => 'https://api.example.com/items?ids=1,2,3;x=4&page=2',
+            'last' => 'https://api.example.com/items?page=9',
+        ], LinkHeader::parse('<https://api.example.com/items?ids=1,2,3;x=4&page=2>; rel="next", <https://api.example.com/items?page=9>; rel="last"'));
+    }
+
+    public function test_every_relation_of_one_link_counts(): void {
+        $this->assertSame(['prev' => '/a', 'next' => '/a'], LinkHeader::parse('</a>; rel="prev next"'));
+    }
+
+    public function test_rel_is_read_from_its_own_parameter_only(): void {
+        $this->assertSame(['next' => '/a'], LinkHeader::parse('</a>; title="x, y; rel=prev"; rel="next"; rel="last"'));
+        $this->assertSame(['next' => '/a'], LinkHeader::parse('</a>; title="\\"rel=prev\\""; crossorigin; rel=next'));
+        $this->assertSame([], LinkHeader::parse('</a>; hreflang=de'));
+    }
 }

@@ -23,31 +23,43 @@ use Psr\Http\Message\ResponseInterface;
  * weiter.
  */
 final class LinkHeader {
+    /** Ein Parameter: ;name, ;name=wert oder ;name="wert" — im Wert in Anführungszeichen ist jedes Zeichen erlaubt. */
+    private const PARAMETER = '\s*;\s*([^\s=;,"]+)\s*(?:=\s*(?:"((?:[^"\\\\]|\\\\.)*)"|([^\s;,"]*)))?';
+
     /**
      * Alle Relationen eines Link-Headers.
+     *
+     * Kommas und Semikolons innerhalb von `<…>` und von Anführungszeichen
+     * trennen nicht, `rel` darf mehrere Relationen nennen, und nur sein erstes
+     * Vorkommen je Eintrag zählt (RFC 8288 Abschnitt 3 und 3.3).
      *
      * @return array<string, string> rel => URL
      */
     public static function parse(string $linkHeader): array {
         $links = [];
 
-        if (trim($linkHeader) === '') {
-            return $links;
-        }
-
-        foreach (explode(',', $linkHeader) as $part) {
-            if (preg_match('/<\s*([^>]+?)\s*>\s*;\s*(.+)/', trim($part), $matches) !== 1) {
-                continue;
+        preg_match_all('~<([^>]*)>((?:' . self::PARAMETER . ')*)~', $linkHeader, $entries, PREG_SET_ORDER);
+        foreach ($entries as $entry) {
+            foreach (self::relations($entry[2]) as $relation) {
+                $links[$relation] = trim($entry[1]);
             }
-
-            if (preg_match('/rel\s*=\s*"?\s*([^";\s]+)\s*"?/i', $matches[2], $rel) !== 1) {
-                continue;
-            }
-
-            $links[strtolower($rel[1])] = trim($matches[1]);
         }
 
         return $links;
+    }
+
+    /** @return list<string> */
+    private static function relations(string $parameters): array {
+        preg_match_all('~' . self::PARAMETER . '~', $parameters, $matches, PREG_SET_ORDER);
+        foreach ($matches as $match) {
+            if (strtolower($match[1]) === 'rel') {
+                $value = strtolower(trim(($match[2] ?? '') . ($match[3] ?? '')));
+
+                return $value === '' ? [] : (preg_split('/\s+/', $value) ?: []);
+            }
+        }
+
+        return [];
     }
 
     /**

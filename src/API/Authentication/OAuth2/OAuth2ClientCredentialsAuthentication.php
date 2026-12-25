@@ -13,7 +13,7 @@ declare(strict_types=1);
 namespace APIToolkit\API\Authentication\OAuth2;
 
 use APIToolkit\Contracts\Interfaces\API\{OAuth2TokenStoreInterface, RefreshableAuthenticationInterface};
-use APIToolkit\Exceptions\ApiException;
+use Throwable;
 
 /**
  * Bearer authentication backed by the OAuth2 Client Credentials grant.
@@ -91,15 +91,17 @@ class OAuth2ClientCredentialsAuthentication implements RefreshableAuthentication
      *
      * Called by ClientAbstract after a 401: the stored token is discarded
      * and replaced by a freshly fetched one, then the request is retried
-     * exactly once. Never throws: returns false when the token endpoint
-     * rejects the fetch, so the original 401 can propagate unmasked.
+     * exactly once. Returns false when no token can be fetched — rejected,
+     * unreachable, unusable answer —, so the original 401 can propagate
+     * unmasked.
      */
     public function refresh(): bool {
         $this->tokenStore->clear();
 
         try {
             $token = $this->grant->fetchToken($this->scopes, $this->additionalTokenParams);
-        } catch (ApiException) {
+        } catch (Throwable) {
+            // The grant has logged it; the caller continues with the 401.
             return false;
         }
 

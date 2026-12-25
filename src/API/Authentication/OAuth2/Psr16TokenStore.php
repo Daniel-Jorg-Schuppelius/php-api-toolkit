@@ -37,12 +37,7 @@ class Psr16TokenStore implements OAuth2TokenStoreInterface {
             return null;
         }
 
-        $data = json_decode($raw, true);
-        if (!is_array($data)) {
-            return null;
-        }
-
-        return OAuth2Token::fromArray($data);
+        return OAuth2Token::tryFromArray(json_decode($raw, true));
     }
 
     public function save(OAuth2Token $token): void {
