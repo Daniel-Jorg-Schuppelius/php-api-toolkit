@@ -3,7 +3,7 @@
 Changes that callers notice. Older releases: see the
 [tags on GitHub](https://github.com/daniel-jorg-schuppelius/php-api-toolkit/tags).
 
-## Unreleased
+## 2.14.0 (2026-12-25)
 
 ### Requirements
 
