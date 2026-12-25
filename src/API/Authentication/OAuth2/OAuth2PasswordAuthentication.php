@@ -14,6 +14,7 @@ namespace APIToolkit\API\Authentication\OAuth2;
 
 use APIToolkit\Contracts\Interfaces\API\{OAuth2TokenStoreInterface, RefreshableAuthenticationInterface};
 use APIToolkit\Exceptions\ApiException;
+use Throwable;
 
 /**
  * Bearer authentication backed by the password grant: logs in with the stored
@@ -91,14 +92,16 @@ class OAuth2PasswordAuthentication implements RefreshableAuthenticationInterface
      *
      * Called by ClientAbstract after a 401: the stored token is discarded and
      * replaced by a freshly fetched one, then the request is retried exactly
-     * once. Never throws, so the original 401 can propagate unmasked.
+     * once. Returns false when the login fails for whatever reason, so the
+     * original 401 can propagate unmasked.
      */
     public function refresh(): bool {
         $this->tokenStore->clear();
 
         try {
             $token = $this->login();
-        } catch (ApiException) {
+        } catch (Throwable) {
+            // The grant has logged it; the caller continues with the 401.
             return false;
         }
 

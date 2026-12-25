@@ -103,6 +103,28 @@ class ClientMethodAwareRetryTest extends Test {
         $this->assertSame(0, $this->mockHandler->count());
     }
 
+    public function test_a_rejected_certificate_is_not_retried(): void {
+        $request = new Request('GET', '/x');
+        $client = $this->makeClient([
+            new ConnectException('cURL error 60: SSL certificate problem: self-signed certificate (see https://curl.se)', $request),
+            new Response(200, [], ''),
+        ]);
+
+        try {
+            $client->get('/x');
+            $this->fail('Ein abgelehntes Zertifikat muss als Ausnahme ankommen.');
+        } catch (ConnectException) {
+            $this->assertSame(1, $this->mockHandler->count(), 'Der zweite Versuch darf nicht stattfinden.');
+        }
+
+        // Gegenprobe: Ein abgelehnter Verbindungsaufbau wird weiter wiederholt.
+        $client = $this->makeClient([
+            new ConnectException('cURL error 7: Failed to connect', $request),
+            new Response(200, [], ''),
+        ]);
+        $this->assertSame(200, $client->get('/x')->getStatusCode());
+    }
+
     public function test_lock_is_not_idempotent_and_not_retried(): void {
         // LOCK fehlt bewusst in IDEMPOTENT_METHODS (RFC 4918: nicht idempotent).
         $client = $this->makeClient([
@@ -275,5 +297,52 @@ class ClientMethodAwareRetryTest extends Test {
 
         $this->assertSame(200, $response->getStatusCode());
         $this->assertSame(0, $this->mockHandler->count());
+    }
+
+    // ---- Einstufung je Aufruf: Option "idempotent" ----------------------
+
+    public function test_put_marked_as_not_idempotent_is_not_retried(): void {
+        // Ein anlegendes PUT: Der erste Versuch kann schon gewirkt haben.
+        $client = $this->makeClient([
+            new Response(503, ['Retry-After' => '0']),
+            new Response(200, [], '{}'),
+        ]);
+
+        try {
+            $client->put('/documents/1', ['json' => [], 'idempotent' => false]);
+            $this->fail('Das PUT hätte den 503 durchreichen müssen.');
+        } catch (ServiceUnavailableException $e) {
+            $this->assertSame(503, $e->getCode());
+        }
+
+        $this->assertSame(1, $this->mockHandler->count());
+    }
+
+    public function test_put_marked_as_not_idempotent_is_retried_with_idempotency_key(): void {
+        $client = $this->makeClient([
+            new Response(503, ['Retry-After' => '0']),
+            new Response(200, [], '{}'),
+        ]);
+
+        $response = $client->put('/documents/1', ['json' => [], 'idempotent' => false, 'idempotency_key' => 'k-1']);
+
+        $this->assertSame(200, $response->getStatusCode());
+    }
+
+    public function test_reading_post_marked_as_idempotent_is_retried(): void {
+        $client = $this->makeClient([
+            new Response(503, ['Retry-After' => '0']),
+            new Response(200, [], '{}'),
+        ]);
+
+        $this->assertSame(200, $client->post('/search', ['json' => [], 'idempotent' => true])->getStatusCode());
+    }
+
+    public function test_idempotent_option_never_reaches_the_http_client(): void {
+        $client = $this->makeClient([new Response(200, [], '{}')]);
+
+        $client->put('/documents/1', ['idempotent' => false]);
+
+        $this->assertArrayNotHasKey('idempotent', $this->mockHandler->getLastOptions());
     }
 }

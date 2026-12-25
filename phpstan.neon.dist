@@ -1,8 +1,8 @@
 parameters:
     level: 8
     phpVersion:
-        min: 80100
-        max: 80599
+        min: 80200
+        max: 80699
     paths:
         - src
         - tests

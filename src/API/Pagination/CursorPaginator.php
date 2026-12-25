@@ -39,6 +39,7 @@ use RuntimeException;
 class CursorPaginator implements IteratorAggregate {
     protected Closure $pageFetcher;
     protected ?int $maxPages;
+    protected bool $truncated = false;
 
     /**
      * @param callable(?string): CursorPage $pageFetcher Loads one page for the given cursor
@@ -72,6 +73,7 @@ class CursorPaginator implements IteratorAggregate {
      * @return Generator<int, CursorPage>
      */
     public function pages(): Generator {
+        $this->truncated = false;
         $cursor = null;
         $pageCount = 0;
         $seenCursors = [];
@@ -101,6 +103,13 @@ class CursorPaginator implements IteratorAggregate {
 
             $cursor = $nextCursor;
         } while ($cursor !== null && ($this->maxPages === null || $pageCount < $this->maxPages));
+
+        $this->truncated = $cursor !== null;
+    }
+
+    /** Whether the last iteration stopped at $maxPages although the API has more pages. */
+    public function isTruncated(): bool {
+        return $this->truncated;
     }
 
     /**

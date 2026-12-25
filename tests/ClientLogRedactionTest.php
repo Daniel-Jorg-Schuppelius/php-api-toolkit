@@ -14,10 +14,13 @@ namespace Tests;
 
 use APIToolkit\API\Authentication\ApiKeyAuthentication;
 use APIToolkit\Contracts\Abstracts\API\ClientAbstract;
+use APIToolkit\Contracts\Interfaces\API\RefreshableAuthenticationInterface;
 use GuzzleHttp\{Client as HttpClient, HandlerStack};
+use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Handler\MockHandler;
-use GuzzleHttp\Psr7\Response;
+use GuzzleHttp\Psr7\{Request, Response, Utils};
 use Psr\Log\{AbstractLogger, LoggerInterface};
+use RuntimeException;
 use Tests\Contracts\Test;
 
 class ClientLogRedactionTest extends Test {
@@ -200,6 +203,119 @@ class ClientLogRedactionTest extends Test {
         ]]);
 
         $this->assertStringNotContainsString('multipart-secret', (string) json_encode($this->spyLogger->records));
+    }
+
+    /** The payload of an upload is personal data more often than not, and binary noise otherwise. */
+    public function test_uploaded_file_is_described_instead_of_logged(): void {
+        $this->makeClient()->post('/upload', ['multipart' => [
+            ['name' => 'file', 'contents' => 'KUNDENAKTE', 'filename' => 'akte.pdf'],
+            ['name' => 'scan', 'contents' => Utils::streamFor('PERSONALAKTE')],
+            ['name' => 'kind', 'contents' => 'voucher'],
+        ]]);
+
+        $log = $this->writtenLog();
+        $this->assertStringNotContainsString('KUNDENAKTE', $log);
+        $this->assertStringNotContainsString('PERSONALAKTE', $log);
+        $this->assertStringContainsString('[file, 10 bytes]', $log);
+        $this->assertStringContainsString('voucher', $log);
+    }
+
+    private function writtenLog(): string {
+        return (string) json_encode($this->spyLogger->records, JSON_UNESCAPED_SLASHES);
+    }
+
+    public function test_key_headers_from_defaults_and_unlisted_parameters_are_redacted(): void {
+        $client = $this->makeClient();
+        $client->setDefaultHeaders(['X-Shopify-Access-Token' => 'GEHEIM-1', 'dhl-api-key' => 'GEHEIM-2', 'X-Tenant' => 'GEHEIM-3']);
+        $client->addSensitiveHeader('X-Tenant');
+        $client->addSensitiveParam('pin');
+
+        $client->post('/x?key=GEHEIM-4&pin=GEHEIM-5', ['json' => ['device_code' => 'GEHEIM-6', 'login' => ['s_pw' => 'GEHEIM-7', 'pin' => 'GEHEIM-8']]]);
+
+        $this->assertStringNotContainsString('GEHEIM', $this->writtenLog());
+    }
+
+    public function test_idempotency_key_stays_readable(): void {
+        $client = $this->makeClient();
+        $client->post('/x', ['idempotency_key' => 'vorgang-17']);
+
+        $this->assertStringContainsString('vorgang-17', $this->writtenLog());
+    }
+
+    public function test_object_body_is_named_but_not_written(): void {
+        $client = $this->makeClient();
+        $client->post('/x', ['json' => (object) ['password' => 'GEHEIM']]);
+
+        $this->assertStringContainsString('stdClass', $this->writtenLog());
+        $this->assertStringNotContainsString('GEHEIM', $this->writtenLog());
+    }
+
+    public function test_messages_after_a_401_and_transport_errors_carry_no_query_secret(): void {
+        $url = '/x?api_key=GEHEIM&page=2';
+        $request = new Request('GET', 'https://api.example.com' . $url);
+        // Wortlaut wie in Guzzles CurlFactory: die Meldung nennt die volle URL.
+        $timeout = new ConnectException('cURL error 28: Operation timed out for https://api.example.com' . $url, $request, new RuntimeException('https://api.example.com' . $url));
+        $mock = new MockHandler([new Response(401), $timeout, $timeout, $timeout]);
+
+        $client = new RedactionTestClient('https://api.example.com', $this->spyLogger, false, new HttpClient(['handler' => HandlerStack::create($mock)]));
+        $client->setBaseRetryDelay(0);
+        $client->setRequestInterval(0.0);
+        $client->setAuthentication(new class implements RefreshableAuthenticationInterface {
+            public function getAuthHeaders(): array {
+                return ['Authorization' => 'Bearer x'];
+            }
+
+            public function getType(): string {
+                return 'test';
+            }
+
+            public function isValid(): bool {
+                return true;
+            }
+
+            public function refresh(): bool {
+                return true;
+            }
+        });
+
+        try {
+            $client->get($url);
+            $this->fail('Der Transportfehler wurde verschluckt.');
+        } catch (ConnectException) {
+            $log = $this->writtenLog();
+        }
+
+        $this->assertStringContainsString('Received 401', $log);
+        $this->assertStringContainsString('Operation timed out', $log);
+        $this->assertStringContainsString('page=2', $log);
+        $this->assertStringNotContainsString('GEHEIM', $log);
+    }
+
+    public function test_the_trace_of_a_transport_error_carries_no_arguments(): void {
+        $client = $this->makeClient();
+        $client->setMaxRetries(1);
+        $this->mockHandler->reset();
+        $connect = static function (string $token): never {
+            throw new ConnectException('Connection refused', new Request('GET', '/x'), new RuntimeException('Zusage an ' . strlen($token) . ' Zeichen'));
+        };
+        $this->mockHandler->append(static fn () => $connect('geheim-7f3a'));
+        // Vorgaben von PHP ohne php.ini
+        $settings = ['zend.exception_ignore_args' => '0', 'zend.exception_string_param_max_len' => '15'];
+        $previous = array_map(ini_get(...), array_combine(array_keys($settings), array_keys($settings)));
+        array_map(ini_set(...), array_keys($settings), $settings);
+
+        try {
+            $client->get('/x');
+            $this->fail('Der Transportfehler muss ankommen.');
+        } catch (ConnectException $e) {
+            // Gegenprobe: PHP selbst nennt das Argument in der Spur.
+            $this->assertStringContainsString('geheim-7f3a', $e->getTraceAsString());
+        } finally {
+            array_map(ini_set(...), array_keys($previous), $previous);
+        }
+
+        $this->assertStringContainsString('ClientLogRedactionTest.php', $this->writtenLog());
+        $this->assertStringNotContainsString('geheim-7f3a', $this->writtenLog());
     }
 
     public function test_proxy_debug_log_strips_credentials(): void {

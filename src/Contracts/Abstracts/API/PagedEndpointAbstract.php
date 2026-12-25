@@ -12,7 +12,7 @@ declare(strict_types=1);
 
 namespace APIToolkit\Contracts\Abstracts\API;
 
-use APIToolkit\API\Pagination\OffsetPaginator;
+use APIToolkit\API\Pagination\{OffsetPage, OffsetPaginator};
 use Generator;
 
 /**
@@ -23,6 +23,10 @@ use Generator;
  * Abbruchbedingung selbst. Wie eine Seite adressiert wird, entscheidet das
  * SDK über {@see pageQueryParams()} — seitennummern-basierte APIs
  * (page/size) und offset-basierte (limit/offset) unterscheiden sich nur darin.
+ *
+ * Nennt die API eine Gesamtzahl oder markiert sie die letzte Seite, überschreibt
+ * das SDK {@see loadPage()}. Nur dann fällt auf, wenn der Server kleinere Seiten
+ * liefert als angefragt; ohne diese Angabe gilt die erste kurze Seite als letzte.
  */
 abstract class PagedEndpointAbstract extends EndpointAbstract {
     /** Obergrenze der Einträge je Anfrage; von der API vorgegeben. */
@@ -51,19 +55,34 @@ abstract class PagedEndpointAbstract extends EndpointAbstract {
     abstract protected function pageItems(array $queryParams, array $options): array;
 
     /**
-     * Iteriert alle Treffer einer Suche über sämtliche Seiten hinweg.
+     * Eine Seite samt Gesamtzahl bzw. Ende-Kennzeichen der API.
+     *
+     * @param array<string, mixed> $queryParams Suchparameter einschließlich Seitenangaben
+     * @param array<string, mixed> $options
+     */
+    protected function loadPage(array $queryParams, int $pageSize, array $options): OffsetPage {
+        $items = $this->pageItems($queryParams, $options);
+
+        return new OffsetPage($items, last: count($items) < $pageSize);
+    }
+
+    /**
+     * Iteriert alle Treffer einer Suche über sämtliche Seiten hinweg. Endet
+     * die Suche an $maxPages, obwohl weitere Seiten folgen, steht das als
+     * Warnung im Log, und getReturn() liefert nach dem Durchlauf false statt true.
      *
      * @param array<string, mixed> $queryParams Suchparameter ohne Seitenangaben
      * @param array<string, mixed> $options
      * @param int|null $maxPages Obergrenze für die Zahl geladener Seiten
-     * @return Generator<int, mixed>
+     * @return Generator<int, mixed, mixed, bool>
      */
     public function searchAll(array $queryParams = [], int $pageSize = self::DEFAULT_PAGE_SIZE, array $options = [], ?int $maxPages = null): Generator {
         $pageSize = max(1, min($pageSize, static::MAX_PAGE_SIZE));
 
         $paginator = new OffsetPaginator(
-            fn (int $page): array => $this->pageItems(
+            fn (int $page): OffsetPage => $this->loadPage(
                 array_merge($queryParams, $this->pageQueryParams($page, $pageSize)),
+                $pageSize,
                 $options
             ),
             $pageSize,
@@ -72,5 +91,11 @@ abstract class PagedEndpointAbstract extends EndpointAbstract {
         );
 
         yield from $paginator;
+
+        if ($paginator->isTruncated()) {
+            $this->logWarning('searchAll() of ' . static::class . " stopped after {$maxPages} pages — the result is incomplete.");
+        }
+
+        return !$paginator->isTruncated();
     }
 }

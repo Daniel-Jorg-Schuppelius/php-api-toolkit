@@ -65,12 +65,7 @@ class EncryptedFileTokenStore extends FileTokenStore {
             return null;
         }
 
-        $data = json_decode($plaintext, true);
-        if (!is_array($data)) {
-            return null;
-        }
-
-        return OAuth2Token::fromArray($data);
+        return OAuth2Token::tryFromArray(json_decode($plaintext, true));
     }
 
     public function save(OAuth2Token $token): void {

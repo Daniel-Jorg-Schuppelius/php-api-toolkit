@@ -12,7 +12,7 @@ declare(strict_types=1);
 
 namespace APIToolkit\API\Authentication\OAuth2;
 
-use APIToolkit\Exceptions\{ApiException, BadRequestException};
+use APIToolkit\Exceptions\BadRequestException;
 use GuzzleHttp\Client as HttpClient;
 use InvalidArgumentException;
 use Psr\Log\LoggerInterface;
@@ -29,6 +29,9 @@ use RuntimeException;
  * retries) are shared via OAuth2GrantAbstract.
  */
 class OAuth2DeviceCodeGrant extends OAuth2GrantAbstract {
+    /** Overall limit for pollForToken() when the caller names none (the lifetime most providers give a device code). */
+    public const DEFAULT_EXPIRES_IN = 900;
+
     protected string $deviceAuthorizationUrl;
 
     /**
@@ -79,7 +82,7 @@ class OAuth2DeviceCodeGrant extends OAuth2GrantAbstract {
         $payload = json_decode((string) $response->getBody(), true);
         if (!is_array($payload) || !isset($payload['device_code'], $payload['user_code'])
             || !is_string($payload['device_code']) || !is_string($payload['user_code'])) {
-            throw new ApiException('Device authorization endpoint returned an unexpected payload', $response->getStatusCode(), $response);
+            throw self::unexpectedPayload('Device authorization endpoint returned an unexpected payload', $response, $payload);
         }
 
         // Normalize the poll interval (RFC 8628 default is 5 seconds).
@@ -87,8 +90,8 @@ class OAuth2DeviceCodeGrant extends OAuth2GrantAbstract {
             'device_code' => $payload['device_code'],
             'user_code' => $payload['user_code'],
             'verification_uri' => isset($payload['verification_uri']) && is_string($payload['verification_uri']) ? $payload['verification_uri'] : '',
-            'expires_in' => isset($payload['expires_in']) && is_numeric($payload['expires_in']) ? (int) $payload['expires_in'] : 0,
-            'interval' => isset($payload['interval']) && is_numeric($payload['interval']) ? (int) $payload['interval'] : 5,
+            'expires_in' => OAuth2Token::parseLifetime($payload['expires_in'] ?? null) ?? 0,
+            'interval' => OAuth2Token::parseLifetime($payload['interval'] ?? null) ?? 5,
         ];
         if (isset($payload['verification_uri_complete']) && is_string($payload['verification_uri_complete'])) {
             $result['verification_uri_complete'] = $payload['verification_uri_complete'];
@@ -117,14 +120,16 @@ class OAuth2DeviceCodeGrant extends OAuth2GrantAbstract {
     /**
      * Poll the token endpoint until the user approves the device (or it times
      * out). Honours the server's authorization_pending / slow_down responses.
+     * Never waits past the overall timeout, whatever interval the server asks
+     * for.
      *
      * @param string $deviceCode Device code from requestDeviceCode()
      * @param int $interval Poll interval in seconds (RFC 8628 minimum is 5)
-     * @param int|null $expiresIn Optional overall timeout in seconds
+     * @param int|null $expiresIn Overall timeout in seconds, usually expires_in from requestDeviceCode() (null = DEFAULT_EXPIRES_IN)
      */
     public function pollForToken(string $deviceCode, int $interval = 5, ?int $expiresIn = null): OAuth2Token {
         $interval = max(1, $interval);
-        $deadline = $expiresIn !== null ? time() + $expiresIn : null;
+        $deadline = $this->now() + ($expiresIn ?? self::DEFAULT_EXPIRES_IN);
 
         while (true) {
             try {
@@ -139,12 +144,18 @@ class OAuth2DeviceCodeGrant extends OAuth2GrantAbstract {
                 }
             }
 
-            if ($deadline !== null && time() >= $deadline) {
+            $remaining = $deadline - $this->now();
+            if ($remaining <= 0) {
                 throw new RuntimeException('Device authorization timed out before the user approved the request');
             }
 
-            $this->wait($interval);
+            $this->wait(min($interval, $remaining));
         }
+    }
+
+    /** Current time for the polling deadline. Overridable together with wait(). */
+    protected function now(): int {
+        return time();
     }
 
     /**

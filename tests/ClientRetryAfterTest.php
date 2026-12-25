@@ -52,6 +52,26 @@ class ClientRetryAfterTest extends Test {
         $this->assertLessThanOrEqual(30, $seconds);
     }
 
+    public function test_reset_header_does_not_replace_the_backoff_while_budget_is_left(): void {
+        $client = $this->makeClient();
+        $reset = (string) (time() + 3500);
+
+        // GitHub sendet den Reset auf jeder Antwort — ein kurzer 503 hat damit nichts zu tun.
+        $this->assertSame(1, $client->exposeResolveRetryDelay(1, new Response(503, ['X-RateLimit-Remaining' => '4999', 'X-RateLimit-Reset' => $reset])));
+        $this->assertSame(60, $client->exposeResolveRetryDelay(1, new Response(503, ['X-RateLimit-Remaining' => '0', 'X-RateLimit-Reset' => $reset])));
+        $this->assertSame(60, $client->exposeResolveRetryDelay(1, new Response(429, ['X-RateLimit-Reset' => $reset])));
+    }
+
+    public function test_infinite_or_absurd_retry_after_does_not_mean_immediately(): void {
+        $client = $this->makeClient();
+
+        foreach (['INF', '1e999', 'NAN'] as $value) {
+            $this->assertNull($client->exposeRetryAfterSeconds(new Response(429, ['Retry-After' => $value])), $value);
+        }
+        $this->assertSame(60, $client->exposeResolveRetryDelay(1, new Response(429, ['Retry-After' => '1e30'])));
+        $this->assertSame(1, $client->exposeResolveRetryDelay(1, new Response(429, ['Retry-After' => '1e999'])));
+    }
+
     public function test_retry_after_http_date_in_the_past_yields_zero(): void {
         $client = $this->makeClient();
         $response = new Response(429, ['Retry-After' => gmdate('D, d M Y H:i:s', time() - 120) . ' GMT']);

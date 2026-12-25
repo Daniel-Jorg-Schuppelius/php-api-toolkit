@@ -16,6 +16,7 @@ use APIToolkit\Contracts\Abstracts\API\ClientAbstract;
 use APIToolkit\Exceptions\ApiException;
 use GuzzleHttp\Client as HttpClient;
 use InvalidArgumentException;
+use Psr\Http\Message\ResponseInterface;
 use Psr\Log\LoggerInterface;
 use RuntimeException;
 
@@ -168,11 +169,27 @@ abstract class OAuth2GrantAbstract extends ClientAbstract {
 
         $payload = json_decode((string) $response->getBody(), true);
 
-        if (!is_array($payload) || !isset($payload['access_token'])) {
-            throw new ApiException('OAuth2 token endpoint returned an unexpected payload', $response->getStatusCode(), $response);
+        if (!is_array($payload) || !is_string($payload['access_token'] ?? null) || $payload['access_token'] === '') {
+            throw self::unexpectedPayload('OAuth2 token endpoint returned an unexpected payload', $response, $payload);
         }
 
         return OAuth2Token::fromResponse($payload);
+    }
+
+    /**
+     * Exception for a success response that does not look like one. The body
+     * may well contain tokens under names the toolkit does not expect, so the
+     * log gets the field names only.
+     */
+    protected static function unexpectedPayload(string $message, ResponseInterface $response, mixed $payload): ApiException {
+        $note = is_array($payload)
+            ? '[withheld, fields: ' . implode(', ', array_keys($payload)) . ']'
+            : '[withheld, no JSON object, ' . strlen((string) $response->getBody()) . ' bytes]';
+
+        $exception = ApiException::deferLogging(static fn (): ApiException => new ApiException($message, $response->getStatusCode(), $response));
+        $exception->withholdContentFromLog($note)->log();
+
+        return $exception;
     }
 
     /**
@@ -211,7 +228,7 @@ abstract class OAuth2GrantAbstract extends ClientAbstract {
 
     protected function requireClientSecret(): string {
         if ($this->clientSecret === '') {
-            throw new RuntimeException('Client secret is required for client_secret_post/client_secret_basic — use setPrivateKeyJwt() for assertion-based clients.');
+            self::logErrorAndThrow(RuntimeException::class, 'Client secret is required for client_secret_post/client_secret_basic — use setPrivateKeyJwt() for assertion-based clients.');
         }
 
         return $this->clientSecret;
@@ -225,10 +242,10 @@ abstract class OAuth2GrantAbstract extends ClientAbstract {
      */
     protected function buildClientAssertion(): string {
         if ($this->assertionPrivateKey === null) {
-            throw new RuntimeException('No private key configured — call setPrivateKeyJwt() first.');
+            self::logErrorAndThrow(RuntimeException::class, 'No private key configured — call setPrivateKeyJwt() first.');
         }
         if (!extension_loaded('openssl')) {
-            throw new RuntimeException('private_key_jwt requires the openssl extension');
+            self::logErrorAndThrow(RuntimeException::class, 'private_key_jwt requires the openssl extension');
         }
 
         $header = ['alg' => 'RS256', 'typ' => 'JWT'];

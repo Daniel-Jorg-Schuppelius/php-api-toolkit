@@ -17,6 +17,7 @@ use Generator;
 use InvalidArgumentException;
 use IteratorAggregate;
 use Psr\Http\Message\ResponseInterface;
+use RuntimeException;
 
 /**
  * Transparently iterates API results paginated via RFC 8288 Link headers
@@ -25,7 +26,13 @@ use Psr\Http\Message\ResponseInterface;
  * The page fetcher is invoked with the next URL to load (null for the first
  * page) and returns the PSR-7 response; an items extractor pulls the item list
  * out of that response. Iteration follows the `rel="next"` link until it is
- * absent.
+ * absent. A link that was already followed aborts with a RuntimeException —
+ * guard against endless pagination loops. When the optional $maxPages limit
+ * ends the iteration early, isTruncated() says so.
+ *
+ * The next URL comes from the server. ClientAbstract sends its credentials only
+ * to the origin of the base URL (and trusted origins); a fetcher built on
+ * another client has to check the target itself.
  *
  * Example:
  *
@@ -41,6 +48,7 @@ class LinkHeaderPaginator implements IteratorAggregate {
     protected Closure $pageFetcher;
     protected Closure $itemsExtractor;
     protected ?int $maxPages;
+    protected bool $truncated = false;
 
     /**
      * @param callable(?string): ResponseInterface $pageFetcher Loads the given URL (null = first page)
@@ -72,16 +80,32 @@ class LinkHeaderPaginator implements IteratorAggregate {
      * @return Generator<int, array<int, mixed>>
      */
     public function pages(): Generator {
+        $this->truncated = false;
         $url = null;
         $fetched = 0;
+        $visited = [];
 
         do {
             $response = ($this->pageFetcher)($url);
             yield array_values(($this->itemsExtractor)($response));
 
             $fetched++;
+            if ($url !== null) {
+                $visited[$url] = true;
+            }
+
             $url = self::parseNextLink($response->getHeaderLine('Link'));
+            if ($url !== null && isset($visited[$url])) {
+                throw new RuntimeException('Pagination link repeated — aborting to avoid an endless loop.');
+            }
         } while ($url !== null && ($this->maxPages === null || $fetched < $this->maxPages));
+
+        $this->truncated = $url !== null;
+    }
+
+    /** Whether the last iteration stopped at $maxPages although the API has more pages. */
+    public function isTruncated(): bool {
+        return $this->truncated;
     }
 
     /**

@@ -12,8 +12,9 @@ declare(strict_types=1);
 
 namespace APIToolkit\API\Authentication\OAuth2;
 
-use APIToolkit\Contracts\Interfaces\API\{OAuth2TokenStoreInterface, RefreshableAuthenticationInterface};
-use APIToolkit\Exceptions\{ApiException, UnauthorizedException};
+use APIToolkit\Contracts\Interfaces\API\{OAuth2TokenStoreInterface, RefreshableAuthenticationInterface, TokenRefreshLockInterface};
+use APIToolkit\Exceptions\UnauthorizedException;
+use Throwable;
 
 /**
  * Bearer authentication backed by a stored OAuth2 token set.
@@ -24,6 +25,10 @@ use APIToolkit\Exceptions\{ApiException, UnauthorizedException};
  * Implements RefreshableAuthenticationInterface, so ClientAbstract can
  * force a refresh + single retry after a 401 (server-side invalidation).
  *
+ * With a TokenRefreshLockInterface only one process at a time refreshes the
+ * token; the others then use its result. Needed for providers that rotate the
+ * refresh token when several workers share a connection.
+ *
  * getAuthHeaders() throws UnauthorizedException when no usable token can
  * be obtained; isValid() reports whether an attempt makes sense at all.
  */
@@ -33,23 +38,27 @@ class OAuth2BearerAuthentication implements RefreshableAuthenticationInterface {
     protected int $expiryLeeway;
     /** @var array<string, string> */
     protected array $additionalHeaders;
+    protected ?TokenRefreshLockInterface $refreshLock;
 
     /**
      * @param OAuth2TokenStoreInterface $tokenStore Application-side token persistence
      * @param OAuth2AuthorizationCodeGrant|null $grant Grant used for automatic refresh (optional)
      * @param int $expiryLeeway Seconds before actual expiry a token is treated as expired
      * @param array<string, string> $additionalHeaders Optional additional headers to include
+     * @param TokenRefreshLockInterface|null $refreshLock Serializes the refresh across processes (optional)
      */
     public function __construct(
         OAuth2TokenStoreInterface $tokenStore,
         ?OAuth2AuthorizationCodeGrant $grant = null,
         int $expiryLeeway = 60,
-        array $additionalHeaders = []
+        array $additionalHeaders = [],
+        ?TokenRefreshLockInterface $refreshLock = null
     ) {
         $this->tokenStore = $tokenStore;
         $this->grant = $grant;
         $this->expiryLeeway = $expiryLeeway;
         $this->additionalHeaders = $additionalHeaders;
+        $this->refreshLock = $refreshLock;
     }
 
     public function getAuthHeaders(): array {
@@ -82,31 +91,38 @@ class OAuth2BearerAuthentication implements RefreshableAuthenticationInterface {
     /**
      * Force-refresh the stored token (RefreshableAuthenticationInterface).
      *
-     * Never throws: returns false when no grant/refresh token is available
-     * or the token endpoint rejects the refresh, so the original error
-     * (typically a 401) can propagate unmasked.
+     * Returns false when no grant/refresh token is available or the token
+     * endpoint cannot be used — rejected, unreachable, unusable answer — so
+     * the original error (typically a 401) can propagate unmasked. Only a
+     * store that fails to save throws: a rotated refresh token would
+     * otherwise be lost without a trace.
      */
     public function refresh(): bool {
-        $token = $this->tokenStore->load();
-        $refreshToken = $token?->getRefreshToken();
+        $before = $this->tokenStore->load()?->getAccessToken();
 
-        if ($this->grant === null || $refreshToken === null) {
-            return false;
-        }
+        return $this->synchronized(function () use ($before): bool {
+            $token = $this->tokenStore->load();
+            if ($this->refreshLock !== null && $token !== null && $token->getAccessToken() !== $before) {
+                // Another process refreshed while this one waited for the lock.
+                return true;
+            }
 
-        try {
-            $refreshed = $this->grant->refreshToken($refreshToken);
-        } catch (ApiException) {
-            return false;
-        }
+            $refreshToken = $token?->getRefreshToken();
+            if ($this->grant === null || $refreshToken === null) {
+                return false;
+            }
 
-        if ($refreshed->getRefreshToken() === null) {
-            $refreshed = $refreshed->withRefreshToken($refreshToken);
-        }
+            try {
+                $refreshed = $this->grant->refreshToken($refreshToken);
+            } catch (Throwable) {
+                // The grant has logged it; the caller continues with the error that led here.
+                return false;
+            }
 
-        $this->tokenStore->save($refreshed);
+            $this->saveRefreshed($refreshed, $refreshToken);
 
-        return true;
+            return true;
+        });
     }
 
     /**
@@ -117,29 +133,48 @@ class OAuth2BearerAuthentication implements RefreshableAuthenticationInterface {
      */
     protected function freshToken(): OAuth2Token {
         $token = $this->tokenStore->load();
-
-        if ($token === null) {
-            throw new UnauthorizedException('No OAuth2 token available', 401);
-        }
-
-        if (!$token->isExpired($this->expiryLeeway)) {
+        if ($token !== null && !$token->isExpired($this->expiryLeeway)) {
             return $token;
         }
 
-        $refreshToken = $token->getRefreshToken();
+        return $this->synchronized(function (): OAuth2Token {
+            $token = $this->tokenStore->load();
 
-        if ($this->grant === null || $refreshToken === null) {
-            throw new UnauthorizedException('OAuth2 token is expired and cannot be refreshed', 401);
-        }
+            if ($token === null) {
+                throw new UnauthorizedException('No OAuth2 token available', 401);
+            }
 
-        $refreshed = $this->grant->refreshToken($refreshToken);
+            if (!$token->isExpired($this->expiryLeeway)) {
+                return $token;
+            }
 
+            $refreshToken = $token->getRefreshToken();
+
+            if ($this->grant === null || $refreshToken === null) {
+                throw new UnauthorizedException('OAuth2 token is expired and cannot be refreshed', 401);
+            }
+
+            return $this->saveRefreshed($this->grant->refreshToken($refreshToken), $refreshToken);
+        });
+    }
+
+    /** Providers may omit the refresh token in the response; the previous one then stays valid. */
+    private function saveRefreshed(OAuth2Token $refreshed, string $previousRefreshToken): OAuth2Token {
         if ($refreshed->getRefreshToken() === null) {
-            $refreshed = $refreshed->withRefreshToken($refreshToken);
+            $refreshed = $refreshed->withRefreshToken($previousRefreshToken);
         }
 
         $this->tokenStore->save($refreshed);
 
         return $refreshed;
+    }
+
+    /**
+     * @template T
+     * @param callable(): T $refresh
+     * @return T
+     */
+    private function synchronized(callable $refresh): mixed {
+        return $this->refreshLock === null ? $refresh() : $this->refreshLock->synchronize($refresh);
     }
 }

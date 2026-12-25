@@ -34,6 +34,8 @@ the *application* embedding it, not dead weight:
 | `API\Cache\Psr16ResponseCache` | conditional requests / response caching | — application-side |
 | `API\PendingRequest` | fluent one-off requests outside an endpoint | — application-side |
 | `API\Transport\Psr18Transport` | routing through a PSR-18 client instead of Guzzle | — application-side |
+| `API\Transport\RedirectGuard` | keeps credentials on their own host when a server redirects; built into the client | all, via ClientAbstract |
+| `API\LogRedactor` | removes secrets from headers, parameters and text before logging | all, via ClientAbstract |
 | `Testing\MockApiClient` | endpoint tests without HTTP | lexoffice, orgamax |
 
 **Application-side** means: an SDK exposes the API surface, but signature
@@ -90,13 +92,13 @@ A single entity passed in is still wrapped as a one-element list.
 ## Installation
 
 ```bash
-composer require dschuppelius/php-api-toolkit
+composer require daniel-jorg-schuppelius/php-api-toolkit
 ```
 
 ## Quick Start
 
 ```php
-use APIToolkit\Contracts\Abstracts\API\Authentication\BearerAuthentication;
+use APIToolkit\API\Authentication\BearerAuthentication;
 
 // Create your API client extending ClientAbstract
 // Simply pass the base URL - HttpClient is created internally
@@ -129,6 +131,11 @@ $httpClient = new HttpClient([
 $apiClient = new MyApiClient('https://api.example.com', $logger, false, $httpClient);
 ```
 
+A client you pass in brings its own handler stack, so the redirect protection
+described under [Credentials and foreign hosts](#credentials-and-foreign-hosts) is not
+part of it. Use `RedirectGuard::stack()` instead of `HandlerStack::create()`, or add
+the guard to a stack you already have with `RedirectGuard::register($stack)`.
+
 ## Authentication
 
 The toolkit provides three authentication strategies out of the box:
@@ -136,7 +143,7 @@ The toolkit provides three authentication strategies out of the box:
 ### Bearer Token (OAuth2, JWT)
 
 ```php
-use APIToolkit\Contracts\Abstracts\API\Authentication\BearerAuthentication;
+use APIToolkit\API\Authentication\BearerAuthentication;
 
 $auth = new BearerAuthentication('your-jwt-token');
 $client->setAuthentication($auth);
@@ -148,7 +155,7 @@ $auth->setToken('new-refreshed-token');
 ### Basic Authentication
 
 ```php
-use APIToolkit\Contracts\Abstracts\API\Authentication\BasicAuthentication;
+use APIToolkit\API\Authentication\BasicAuthentication;
 
 $auth = new BasicAuthentication('username', 'password');
 $client->setAuthentication($auth);
@@ -157,7 +164,7 @@ $client->setAuthentication($auth);
 ### API Key
 
 ```php
-use APIToolkit\Contracts\Abstracts\API\Authentication\ApiKeyAuthentication;
+use APIToolkit\API\Authentication\ApiKeyAuthentication;
 
 // Default header: X-API-Key
 $auth = new ApiKeyAuthentication('your-api-key');
@@ -224,6 +231,43 @@ $auth = new OAuth2PasswordAuthentication($grant, $username, $password, $myTokenS
 $client->setAuthentication($auth);
 ```
 
+### OAuth2 Authorization Code (user consent)
+
+Create the `state` value before the redirect, keep it in the session and compare it
+when the browser comes back. `verifyState()` compares in constant time and rejects an
+empty value on either side:
+
+```php
+use APIToolkit\API\Authentication\OAuth2\OAuth2AuthorizationCodeGrant;
+
+$state = OAuth2AuthorizationCodeGrant::generateState();
+$url = $grant->getAuthorizationUrl($state, ['read'], [], $pkceVerifier);
+
+// Callback
+if (!OAuth2AuthorizationCodeGrant::verifyState($sessionState, $_GET['state'] ?? null)) {
+    // stop: this answer does not belong to a request of this session
+}
+$token = $grant->exchangeAuthorizationCode($code, $pkceVerifier);
+```
+
+**Rotating refresh tokens need a lock.** Some providers invalidate a refresh token as
+soon as it is used. When two processes refresh at the same time, the second one sends a
+token that no longer works. Pass a `TokenRefreshLockInterface`: the refresh then runs in
+one process at a time, and a process that waited uses the token the other one stored.
+
+```php
+use APIToolkit\API\Authentication\OAuth2\{FileRefreshLock, FileTokenStore, OAuth2BearerAuthentication};
+
+$auth = new OAuth2BearerAuthentication(
+    new FileTokenStore('/var/lib/my-app/token.json'),
+    $grant,
+    refreshLock: new FileRefreshLock('/var/lib/my-app/token.json.lock')
+);
+```
+
+`FileRefreshLock` covers processes on one machine. With several servers, implement the
+interface on top of a shared lock (Redis, database).
+
 ### Custom Authentication
 
 Implement `AuthenticationInterface` for custom auth strategies:
@@ -244,6 +288,42 @@ class OAuth1Authentication implements AuthenticationInterface {
         return !empty($this->consumerKey);
     }
 }
+```
+
+An authentication that signs the request body also implements
+`BodySigningAuthenticationInterface`. The client then hands over the final URL,
+including default query parameters, and the exact body it is about to send.
+
+## Credentials and foreign hosts
+
+Credentials belong to the host of the base URL. Endpoints accept absolute URLs, and
+those often come from an API response (download links, `Link` headers), so the client
+checks the target of every request:
+
+- A request to another host is sent **without** authentication headers and without
+  default headers or query parameters that carry a secret. The log gets a warning.
+- On a redirect to another host, `GET` and `HEAD` follow with neutral headers only. For
+  any other method, and for a redirect from https to http, the client throws a
+  `RedirectRefusedException`.
+
+If an API serves files from a second host that needs the same credentials, say so:
+
+```php
+$client->addTrustedOrigin('https://files.example.com');
+```
+
+Scheme, host and port have to match (http → https on the same host is fine); subdomains
+are not included.
+
+## Secrets in logs
+
+Requests, responses and errors are logged with secrets replaced by `[redacted]`. Known
+names (`Authorization`, `api_key`, `client_secret`, `refresh_token`, …) are recognized
+in headers, URLs, JSON and form bodies. Add the names only your API uses:
+
+```php
+$client->addSensitiveHeader('X-Tenant-Pin');
+$client->addSensitiveParam('mandantenschluessel');
 ```
 
 ## Endpoint-style Base URLs
@@ -284,6 +364,9 @@ serve as the fallback hint.
 (`insufficient_quota`, `billing_hard_limit_reached`, …) means the budget is
 spent, not the rate window — retrying is futile, so the exception is thrown
 immediately. Override `shouldRetry()` to change the policy.
+
+**A rejected TLS certificate is not retried** either; the exception is thrown
+immediately.
 
 **Retries are method-aware (BEHAVIOR CHANGE in > v2.9.1).** Only idempotent
 methods (RFC 7231/4918: GET, HEAD, OPTIONS, TRACE, PUT, DELETE, plus the
@@ -333,6 +416,30 @@ try {
     }
 }
 ```
+
+## Pagination
+
+An endpoint that extends `PagedEndpointAbstract` offers `searchAll()`, which walks
+through all pages. By default the first page with fewer entries than requested counts as
+the last one. That is wrong for a server that caps the page size below your request, and
+the rest would be missing. If the API reports a total or marks the last page, override
+`loadPage()`:
+
+```php
+use APIToolkit\API\Pagination\OffsetPage;
+
+protected function loadPage(array $queryParams, int $pageSize, array $options): OffsetPage {
+    $page = $this->search($queryParams, $options);
+
+    return new OffsetPage($page->getItems(), $page->getTotalElements(), $page->isLast());
+}
+```
+
+`OffsetPaginator`, `CursorPaginator` and `LinkHeaderPaginator` throw a `RuntimeException`
+instead of looping when the server returns the same page, cursor or link again.
+`isTruncated()` tells whether `maxPages` ended the run while more pages could follow.
+`searchAll()` logs a warning in that case, and its generator returns `false` instead of
+`true` (`$result->getReturn()` after the loop).
 
 ## Timeouts
 
@@ -430,7 +537,7 @@ $client->setCaBundle(null);  // back to the system trust store
 ## Complete Configuration Example
 
 ```php
-use APIToolkit\Contracts\Abstracts\API\Authentication\BearerAuthentication;
+use APIToolkit\API\Authentication\BearerAuthentication;
 
 // Simple constructor - just base URL
 $client = new MyApiClient('https://api.example.com', $logger);
