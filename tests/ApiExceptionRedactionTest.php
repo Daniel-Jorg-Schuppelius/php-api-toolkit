@@ -12,9 +12,10 @@ declare(strict_types=1);
 
 namespace Tests;
 
-use APIToolkit\Exceptions\ApiException;
+use APIToolkit\Exceptions\{ApiException, NotFoundException};
 use GuzzleHttp\Psr7\Response;
 use Psr\Log\{AbstractLogger, LoggerInterface};
+use ReflectionMethod;
 use Tests\Contracts\Test;
 
 class ApiExceptionRedactionTest extends Test {
@@ -57,6 +58,13 @@ class ApiExceptionRedactionTest extends Test {
 
         $serialized = (string) json_encode($this->spyLogger->records);
         $this->assertStringNotContainsString('abc123', $serialized);
+    }
+
+    /** Laravel ruft report() über Reflection auf; eine nur über __call() erreichbare Methode bräche dort ab. */
+    public function test_report_is_declared_and_leaves_reporting_to_the_framework(): void {
+        $method = new ReflectionMethod(ApiException::class, 'report');
+
+        $this->assertFalse($method->invoke(new NotFoundException('Resource not found', 404)));
     }
 
     public function test_problem_json_and_error_accessors(): void {

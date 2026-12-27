@@ -128,6 +128,15 @@ class ApiException extends Exception {
         self::logException($this, $level ?? $this->logLevel, $this->logContext);
     }
 
+    /**
+     * Für Laravel: ErrorLog nimmt über __call() jeden Methodennamen an, der Exception-Handler hielt
+     * die Exception deshalb für selbstmeldend und brach mit einer ReflectionException ab. `false`
+     * heißt dort: nicht selbst gemeldet, weiter auf dem üblichen Weg.
+     */
+    public function report(): bool {
+        return false;
+    }
+
     public function getResponse(): ?ResponseInterface {
         return $this->response;
     }
