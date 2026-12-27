@@ -3,6 +3,12 @@
 Changes that callers notice. Older releases: see the
 [tags on GitHub](https://github.com/daniel-jorg-schuppelius/php-api-toolkit/tags).
 
+## 2.15.0 (2026-12-27)
+
+- `ApiException::report()` returns `false`. Laravel's exception handler took the exception for
+  self-reporting, because the logging trait accepts every method name, and failed with a
+  `ReflectionException`. Applications no longer need to map the exception to another class.
+
 ## 2.14.0 (2026-12-25)
 
 ### Requirements
